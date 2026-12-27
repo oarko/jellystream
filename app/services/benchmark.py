@@ -418,10 +418,19 @@ async def _measure(cmd: list, copies: int, seconds: Optional[float] = None) -> d
     return {"speeds": speeds, "memory": memory, "cpu": min(1.0, cpu), "error": error, "failed": len(failed)}
 
 
+def _speed_estimate(total: float) -> float:
+    """
+    Channels a total speed is good for, as a decimal. The speed is rounded to a
+    tenth first: runs vary by more than that, and it shouldn't cost a channel.
+    """
+    return round(round(total, 1) * _HEADROOM, 2)
+
+
 def _estimate(single: float, total: float, stream_memory: int, free: Optional[int],
               encoder_limit: Optional[int]) -> dict:
     """Turn measured speeds into a number of channels."""
-    channels, limited_by = int(total * _HEADROOM), "speed"
+    estimate = _speed_estimate(total)
+    channels, limited_by = int(estimate), "speed"
     tight = False
     if channels < 1 and single >= _REALTIME:
         channels, tight = 1, True       # keeps up, with nothing to spare
@@ -433,7 +442,18 @@ def _estimate(single: float, total: float, stream_memory: int, free: Optional[in
             channels, limited_by = fits, "memory"
     if encoder_limit is not None and encoder_limit < channels:
         channels, limited_by = encoder_limit, "encoder"
-    return {"channels": channels, "tight": tight, "limited_by": limited_by}
+    return {"channels": channels, "estimate": estimate, "tight": tight, "limited_by": limited_by}
+
+
+def _add_estimates(report: dict) -> None:
+    """Bring a report saved before estimates were rounded up to date."""
+    for r in report["results"]:
+        if r["status"] != "ok" or "estimate" in r:
+            continue
+        r["estimate"] = _speed_estimate(r["total_speed"])
+        if r["limited_by"] in ("cpu", "gpu") and r["single_speed"] >= _REALTIME:
+            r["tight"] = r["estimate"] < 1
+            r["channels"] = max(1, int(r["estimate"]))
 
 
 async def _test_one(kind: str, enc: dict, dec: dict, output: dict, preset: Optional[str]) -> dict:
@@ -458,7 +478,7 @@ async def _test_one(kind: str, enc: dict, dec: dict, output: dict, preset: Optio
         cpu = max(cpu, together["cpu"])
         if together["failed"]:
             encoder_limit = max(1, len(together["speeds"]))     # e.g. a GPU's session limit
-    estimate = _estimate(single, total, first["memory"], free, encoder_limit)
+    estimate = _estimate(round(single, 2), round(total, 2), first["memory"], free, encoder_limit)
     if estimate["limited_by"] == "speed":
         all_cpu = enc["hwaccel"] == dec["hwaccel"] == "none"
         estimate["limited_by"] = "cpu" if all_cpu or cpu >= _CPU_FULL else "gpu"
@@ -539,6 +559,7 @@ def benchmark_status() -> dict:
         try:
             report = json.loads(_report_path().read_text())
             if report.get("version") == _REPORT_VERSION:
+                _add_estimates(report)
                 _state["report"] = report
         except (OSError, ValueError):
             pass

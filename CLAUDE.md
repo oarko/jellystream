@@ -865,7 +865,7 @@ on elements it may have already destroyed).
   stream rarely fills a machine. Estimate = total speed × 0.8, capped by free memory
 - No settings: `_plan()` tests every encoder × preset × decoder for each output and source, and
   `_TooSlow` skips anything harder than what already failed. The page then picks the setup with the most
-  channels, and the simplest one that's enough for N channels
+  channels, and lists the most channels for every encode/decode pairing
 - Pauses while someone is watching, and repeats a run that a viewer interrupted. Clips and the last report live in
   `data/benchmark/` (git-ignored, otherwise `update.sh` would see a dirty tree)
 - `output_aspect`: `_canvas()` gives square-pixel 4:3 or 16:9; other shapes get bars, never cropped

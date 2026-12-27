@@ -893,7 +893,8 @@ while running, otherwise the last one):
 - `outputs`, `sources`: the kinds of channel and file tested
 - `results`: one per combination of `output`, `source`, `encoder`, `decoder` and `preset` (`null` for
   VAAPI, which has none). `status` is `"ok"`, `"failed"` (+ `error`) or `"skipped"` (an easier combination
-  already failed or was too slow). `channels` is an estimate with 20% in reserve; `tight` means one
+  already failed or was too slow). `estimate` is `total_speed`, rounded to a tenth, less 20% in reserve;
+  `channels` is that as a whole number, after any other limit; `tight` means one
   channel, only just; `limited_by` is `"cpu"` | `"gpu"` | `"memory"` | `"encoder"`; also `cpu_percent`,
   `single_speed`/`total_speed` (× real time) and `stream_memory_mb`
 

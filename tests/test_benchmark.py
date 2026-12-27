@@ -24,6 +24,21 @@ def test_estimate(args, channels, limited_by, tight):
     assert (got["channels"], got["limited_by"], got["tight"]) == (channels, limited_by, tight)
 
 
+def test_a_hair_too_slow_doesnt_cost_a_channel():
+    assert benchmark._estimate(1.99, 2.47, 0, None, None)["channels"] == 2
+    assert benchmark._estimate(1.94, 2.28, 0, None, None)["channels"] == 1
+
+
+def test_saved_reports_get_the_same_estimates():
+    def row(total, **kw):
+        return {"status": "ok", "single_speed": 1.5, "total_speed": total, "channels": 1,
+                "tight": False, "limited_by": "gpu", **kw}
+    report = {"results": [row(2.47), row(2.47, limited_by="memory"), row(0.8, single_speed=0.8, channels=0),
+                          {"status": "skipped", "channels": 0}]}
+    benchmark._add_estimates(report)
+    assert [r["channels"] for r in report["results"]] == [2, 1, 0, 0]
+
+
 def test_access_problem_names_the_group(tmp_path, monkeypatch):
     node = tmp_path / "renderD128"
     node.touch()

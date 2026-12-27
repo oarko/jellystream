@@ -22,6 +22,10 @@ require_once '../config/config.php';
         .count { font-size: 18px; font-weight: bold; color: #81c784; }
         .count.tight { color: #ffd54f; }
         .count.none { color: #ff8a65; }
+        .group td { background: #2a2a2a; font-weight: bold; }
+        .enough { color: #81c784; font-weight: bold; }
+        .short { color: #999; font-weight: bold; }
+        .testing { padding: 18px 0; color: #90caf9; font-size: 18px; font-weight: bold; letter-spacing: 1px; }
         .need { display: flex; align-items: center; gap: 10px; margin-bottom: 14px; font-size: 14px; }
         .need input { width: 80px; }
         details { background: #2a2a2a; border-radius: 6px; padding: 12px 14px; margin-top: 10px; }
@@ -77,12 +81,12 @@ require_once '../config/config.php';
         <div class="card">
             <h2>What Do I Need?</h2>
             <div class="need">
-                <label for="need" style="margin:0;">Channels being watched at the same time</label>
-                <input type="number" id="need" min="1" max="99" value="4" oninput="showReport()">
+                <label for="need" style="margin:0;">Highlight setups that manage at least this many channels</label>
+                <input type="number" id="need" min="1" max="99" value="1" oninput="showReport()">
             </div>
             <div class="hint" style="margin-bottom:12px;">
-                The simplest setup that manages this: the CPU alone if it can, with the slowest preset that keeps
-                up (slower presets look better), otherwise as few GPUs as possible.
+                The most channels each setup can run at once, so you can keep a GPU free for other work if another
+                setup is enough. CPU encoding is shown with its fastest useful preset; slower presets look better.
             </div>
             <div class="scroll" id="enough"></div>
         </div>
@@ -206,6 +210,9 @@ function setupHtml(r) {
         : `Encode: ${esc(s.enc)}<br>Decode: ${esc(s.dec)}`;
 }
 
+// The decimal shows how close it was to the next whole channel.
+const estimateText = r => r.estimate && ['cpu', 'gpu'].includes(r.limited_by) ? `estimated ${r.estimate.toFixed(1)}` : '';
+
 const channelText = n => `${n} channel${n === 1 ? '' : 's'}`;
 
 function grid(cell) {
@@ -217,24 +224,50 @@ function grid(cell) {
         }).join('') + '</tr>').join('') + '</tbody></table>';
 }
 
+// Only a finished test can rule something out.
+const notPossible = why => report.complete
+    ? `<div class="count none">Not possible</div><div class="detail">${why}</div>`
+    : '<div class="detail">Not found before the test was stopped</div>';
+
 const mostOf = rows => [...rows].sort((a, b) => b.channels - a.channels || simpler(a, b))[0];
 
 function bestCell(rows) {
     const usable = rows.filter(r => r.channels > 0);
-    if (!usable.length) return '<div class="count none">Not possible</div><div class="detail">Nothing here keeps up</div>';
+    if (!usable.length) return notPossible('Nothing here keeps up');
     const r = mostOf(usable);
     return `<div class="count ${r.tight ? 'tight' : ''}">${channelText(r.channels)}</div>
-        <div class="detail">${setupHtml(r)}${r.tight ? '<br>Only just keeps up' : ''}</div>`;
+        <div class="detail">${estimateText(r) ? estimateText(r) + '<br>' : ''}${setupHtml(r)}${r.tight ? '<br>Only just keeps up' : ''}</div>`;
 }
 
-function enoughCell(rows) {
-    const need = parseInt($('need').value, 10) || 1;
-    const ok = rows.filter(r => r.channels >= need).sort((a, b) => simpler(a, b) || b.channels - a.channels);
-    if (!ok.length) {
-        const most = Math.max(0, ...rows.map(r => r.channels || 0));
-        return `<div class="count none">Not possible</div><div class="detail">The most is ${channelText(most)}</div>`;
-    }
-    return `${setupHtml(ok[0])}<div class="detail">Manages ${channelText(ok[0].channels)}</div>`;
+// "CPU only", "X only", or who does what. Named by card, as that's what's kept busy.
+function setupName(r) {
+    const card = (list, id) => id === 'none' ? 'CPU' : find(list, id).label.split(' — ')[0];
+    const enc = card(report.encoders, r.encoder), dec = card(report.decoders, r.decoder);
+    const device = id => id.split(':').slice(1).join(':');
+    return device(r.encoder) === device(r.decoder) ? `${enc} only` : `Encode: ${enc}, decode: ${dec}`;
+}
+
+function mostCell(rows) {
+    if (!rows.length) return '<span class="detail">Not tested</span>';
+    const r = mostOf(rows), need = parseInt($('need').value, 10) || 1;
+    if (!r.channels) return `<span class="detail">${rows.every(x => x.status === 'failed') ? "Doesn't work" : r.limited_by === 'memory' ? 'Not enough memory' : 'Too slow'}${estimateText(r) ? `, ${estimateText(r)}` : ''}</span>`;
+    // The best-looking preset that is still enough.
+    const slower = r.preset && r.channels >= need
+        ? rows.filter(x => x.channels >= need).sort((a, b) => presetRank(b.preset) - presetRank(a.preset))[0] : r;
+    return `<span class="${r.channels >= need ? 'enough' : 'short'}">${r.channels}</span>
+        <span class="detail">${[estimateText(r), r.preset && `preset ${r.preset}`, r.tight && 'only just'].filter(Boolean).join(', ')}
+        ${slower !== r ? `<br>${slower.channels} with preset ${esc(slower.preset)}` : ''}</span>`;
+}
+
+function setupsHtml() {
+    const setups = [...new Map(report.results.map(r => [r.encoder + '|' + r.decoder, r])).values()]
+        .sort((a, b) => gpusUsed(a) - gpusUsed(b));
+    return `<table><thead><tr><th>Channel and setup</th>${report.sources.map(s => `<th>Playing a ${esc(s.label)}</th>`).join('')}</tr></thead><tbody>` +
+        report.outputs.filter(o => report.results.some(r => r.output === o.id)).map(o =>
+            `<tr class="group"><td colspan="${report.sources.length + 1}">${esc(o.label)} channel</td></tr>` +
+            setups.map(x => `<tr><td>${esc(setupName(x))}</td>` + report.sources.map(s => `<td>${mostCell(report.results.filter(r =>
+                r.output === o.id && r.source === s.id && r.encoder === x.encoder && r.decoder === x.decoder))}</td>`).join('') + '</tr>').join('')
+        ).join('') + '</tbody></table>';
 }
 
 const LIMITS = { cpu: 'the CPU', gpu: 'the GPU', memory: 'free memory', encoder: 'the GPU\'s stream limit' };
@@ -243,7 +276,7 @@ function allCell(r) {
     if (!r) return '—';
     if (r.status === 'failed') return `<span class="problem" title="${esc(r.error)}">Doesn't work</span>`;
     if (r.status === 'skipped') return '<span class="detail">Skipped: an easier test failed or was too slow</span>';
-    return `<strong>${r.channels || (r.limited_by === 'memory' ? 'Not enough memory' : 'Too slow')}</strong>${r.tight ? ' (only just)' : ''}
+    return `<strong>${r.channels || (r.limited_by === 'memory' ? 'Not enough memory' : 'Too slow')}</strong>${estimateText(r) ? ` <span class="detail">${estimateText(r)}</span>` : ''}${r.tight ? ' (only just)' : ''}
         <div class="detail">${r.total_speed}× real time, CPU ${r.cpu_percent}% busy, ${r.stream_memory_mb} MB each, limited by ${LIMITS[r.limited_by]}</div>`;
 }
 
@@ -267,13 +300,15 @@ function allHtml() {
 
 function showReport() {
     if (report?.encoders) showHardware(report);
-    $('report').hidden = !report?.results.length;
-    if (!report?.results.length) return;
+    const ready = report && (running || report.results.length);
+    $('report').hidden = !ready;
+    if (!ready) return;
     $('report-info').textContent = new Date(report.started_at).toLocaleString()
-        + (report.complete ? '' : running ? ' — still testing, so these can change' : ' — stopped early, so some combinations are missing')
-        + '. Set these under Transcode Settings in the channel editor.';
-    $('best').innerHTML = grid(bestCell);
-    $('enough').innerHTML = grid(enoughCell);
+        + (report.complete ? '.' : running ? '. The answers appear here when the test is done.' : ' — stopped early, so some combinations are missing.')
+        + (running ? '' : ' Set these under Transcode Settings in the channel editor.');
+    const testing = '<div class="testing">TESTING…</div>';
+    $('best').innerHTML = running ? testing : grid(bestCell);
+    $('enough').innerHTML = running ? testing : setupsHtml();
     const open = new Set([...document.querySelectorAll('#all details[open]')].map(d => d.dataset.id));
     $('all').innerHTML = allHtml();
     document.querySelectorAll('#all details').forEach(d => { d.open = open.has(d.dataset.id); });

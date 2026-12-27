@@ -57,6 +57,11 @@ class ScheduleEntry(Base):
     thumbnail_path = Column(Text, nullable=True)         # absolute path to .jpg
     air_date       = Column(String(20), nullable=True)   # "YYYY-MM-DD" from <aired>
 
+    # Set only when this entry was scheduled as the next episode of an in-order
+    # series: identifies the series, and marks the entry as counting towards
+    # its position. NULL for shuffled episodes and movies.
+    series_key = Column(String(255), nullable=True)
+
     created_at = Column(DateTime, server_default=func.now())
 
     # Compound index for fast EPG and "now playing" queries

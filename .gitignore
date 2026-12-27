@@ -35,6 +35,7 @@ app/web/php/.phpconfig
 *.sqlite
 *.sqlite3
 data/database/
+data/benchmark/
 
 # IDE
 .vscode/

@@ -65,6 +65,8 @@ async def shutdown_event():
     stop_scheduler()
     from app.services.stream_proxy import shutdown_streams
     await shutdown_streams()
+    from app.services.benchmark import stop_benchmark
+    await stop_benchmark()
     logger.info("JellyStream shutdown complete")
 
 

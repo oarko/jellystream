@@ -57,9 +57,16 @@ drive automatic schedule generation.
     "channel_type": "video",
     "schedule_type": "genre_auto",
     "schedule_generated_through": "2026-03-01T02:00:00",
+    "keep_parts_together": true,
+    "episode_order": "shuffle",
+    "ordered_series": [],
     "transcode_max_height": 1080,
-    "normalize_output": false,
     "output_fps": "24000/1001",
+    "output_audio": "stereo",
+    "output_range": "sdr",
+    "hdr_only": false,
+    "allow_cpu_hdr": false,
+    "output_aspect": "16:9",
     "transcode_preset": "veryfast",
     "hwaccel": "none",
     "hwaccel_device": null,
@@ -140,14 +147,33 @@ of the two must be provided.
 `content_type` in genre filters: `"movie"`, `"episode"`, or `"both"`.
 `filter_type` in genre filters: `"include"` fetches matching content; `"exclude"` removes matching items from the pool after fetching.
 
+Episode ordering (all optional, shown with their defaults):
+
+```json
+{
+  "keep_parts_together": true,
+  "episode_order": "shuffle",
+  "ordered_series": [{ "series_key": "jellyfin-series-id", "series_name": "Babylon 5" }]
+}
+```
+
+`keep_parts_together`: schedule the parts of a multi-part episode back to back, and count extra
+copies of an episode once. `episode_order`: `"shuffle"` (random episodes) | `"selected"` (the
+shows in `ordered_series` play in order, the rest are random) | `"in_order"` (every show plays in
+order). Different shows are always mixed. Changes apply to newly generated entries only.
+
 Transcode and on-screen-graphic settings may also be set at creation (all optional, shown with
 their defaults):
 
 ```json
 {
   "transcode_max_height": 1080,
-  "normalize_output": false,
   "output_fps": "24000/1001",
+  "output_audio": "stereo",
+  "output_range": "sdr",
+  "hdr_only": false,
+  "allow_cpu_hdr": false,
+  "output_aspect": "16:9",
   "transcode_preset": "veryfast",
   "hwaccel": "none",
   "hwaccel_device": null,
@@ -162,10 +188,13 @@ their defaults):
 }
 ```
 
-`transcode_max_height`: `0` or `null` = no downscale. `normalize_output`: convert every entry to
-one fixed format (16:9 canvas of `transcode_max_height`, or 1080 if unset; 8-bit bt709; 48 kHz
-stereo) so the stream never changes format between entries. `output_fps`: frame rate used when
-`normalize_output` is on — `"24000/1001"` | `"25"` | `"30000/1001"` | `"60000/1001"`. `transcode_preset`: one of `ultrafast`,
+Every entry is converted to one fixed format, because clients stop playback when the format
+changes between entries. `transcode_max_height`: the channel's exact output height (`0` or
+`null` = 1080). `output_audio`: `"stereo"` (surround is downmixed) | `"5.1"` (stereo plays from the
+front left/right). `output_range`: `"sdr"` (H.264; HDR sources are tone-mapped) | `"hdr"` (HDR10 in
+HEVC; SDR sources are mapped into it; rejected with 400 when `hwaccel` is `"none"`, unless `allow_cpu_hdr` is true). `hdr_only`: on
+an `"hdr"` channel, schedule only HDR titles. Channels with `hwaccel` `"none"` only schedule HDR
+titles if `allow_cpu_hdr` is true. `output_aspect`: `"16:9"` | `"4:3"`; other shapes get black bars. `output_fps`: constant output frame rate — `"24000/1001"` | `"25"` | `"30000/1001"` | `"60000/1001"`. `transcode_preset`: one of `ultrafast`,
 `superfast`, `veryfast`, `faster`, `fast`, `medium` (ignored by the `vaapi` hwaccel path).
 `hwaccel`: `"none"` | `"vaapi"` | `"qsv"` | `"nvenc"`. `bug_position`: `"top-left"` |
 `"top-right"` | `"bottom-left"` | `"bottom-right"` | `"center"`. `bug_interval_seconds`: `0`
@@ -189,7 +218,7 @@ On creation, a 7-day schedule is automatically generated if `schedule_type` is `
 
 **PUT** `/api/channels/{id}`
 
-All fields optional. Supplying `libraries` or `genre_filters` replaces the
+All fields optional. Supplying `libraries`, `genre_filters` or `ordered_series` replaces the
 existing lists entirely.
 
 ```json
@@ -207,6 +236,17 @@ existing lists entirely.
 
 Cascades to all `channel_libraries`, `genre_filters`, and `schedule_entries`.
 
+### List a channel's shows
+
+**GET** `/api/channels/{id}/series`
+
+The shows the channel's saved sources and filters produce, for choosing `ordered_series`.
+Fetches from Jellyfin, so it can take a few seconds.
+
+```json
+{ "series": [{ "series_key": "...", "series_name": "Scrubs", "episode_count": 182, "year": 2001 }] }
+```
+
 ### Generate schedule
 
 **POST** `/api/channels/{id}/generate-schedule?days=7&reset=true`
@@ -215,6 +255,7 @@ Cascades to all `channel_libraries`, `genre_filters`, and `schedule_entries`.
 |---|---|---|
 | `days` | `7` | Number of days to generate |
 | `reset` | `false` | If `true`, delete all existing entries first and start from now |
+| `restart_series` | `false` | With `reset=true`: start in-order shows again from their first episode. Otherwise they carry on after the last episode that fully aired |
 
 ```json
 { "message": "Schedule generated: 142 entries created", "count": 142 }
@@ -688,10 +729,10 @@ At a high level, per schedule entry:
    (schedule lengths come from stored metadata and can drift from real file duration)
 2. Prefers direct file access (`file_path`) for near-instant seek; falls back to Jellyfin HTTP stream
 3. Probes audio tracks with `ffprobe` and selects the track matching `PREFERRED_AUDIO_LANGUAGE` (falls back to first audio track)
-4. Encodes to H.264/AAC MPEG-TS, scaled to the channel's `transcode_max_height` (or passed
-   through at full resolution if unset). If the channel has `hwaccel` set, tries software-decode
+4. Encodes to MPEG-TS in the channel's one fixed format: H.264 SDR or HEVC HDR10, stereo or 5.1
+   AAC, always exactly `transcode_max_height` high. If the channel has `hwaccel` set, tries software-decode
    + hardware-encode first (hardware decode is deliberately never used — see CLAUDE.md), falling
-   back to full software (`libx264`) on failure
+   back to full software (`libx264`) on failure (on HDR channels only if `allow_cpu_hdr` is set)
 5. If `bug_enabled` and a valid `bug_image_path` are set, overlays the on-screen graphic via an
    ffmpeg `filter_complex` instead of the plain filter chain, sized to fit within both
    `bug_scale_percent` (width) and `bug_max_height_percent` (height) — whichever is more
@@ -770,7 +811,7 @@ To force an immediate re-download:
 
 ## System / Updates  `/api/system/`
 
-All endpoints here are read-only except the channel-preference write. Applying an update is
+As far as updates go, these endpoints are read-only except the channel-preference write. Applying an update is
 always done via `./update.sh`, run by the admin — not through the API — because the systemd
 service account's own code tree is intentionally read-only (see `deploy/README.md`).
 
@@ -816,6 +857,37 @@ API — no local `git fetch` is performed. Omit `channel` to use the saved prefe
 
 `400` if `channel` isn't `main` or `nightly`. `503` if GitHub is unreachable or this isn't a
 git checkout.
+
+### Hardware
+
+**GET** `/api/system/hardware`
+
+CPU, threads, free memory, ffmpeg version, and `encoders`: every encoder this machine could use, each
+with an `id`, `label`, `hwaccel`, `device`, and `problem` (why it can't be used, or `null`).
+
+### Performance test
+
+Measures how many channels each encoder can stream at once, using the same ffmpeg commands as real
+channels on a generated "1080p show" and "4K HDR movie". Test clips and the last report are kept in
+`data/benchmark/`.
+
+**POST** `/api/system/benchmark`
+
+```json
+{ "encoders": ["none", "vaapi:/dev/dri/renderD128"], "max_height": 1080, "output_aspect": "16:9",
+  "output_fps": "24000/1001", "output_audio": "stereo", "output_range": "sdr", "preset": "veryfast",
+  "force": false }
+```
+
+Only `encoders` (ids from `/hardware`) is required. Returns `202` and runs in the background. `409` if
+someone is watching a channel (send `force: true` to run anyway), `423` if a test is already running.
+
+**GET** `/api/system/benchmark` — `running`, `step`, `done`, `total`, and `report` (partial while
+running, otherwise the last one). Each result has `status` (`"ok"` | `"failed"` + `error`), `channels`
+(estimate with 20% in reserve), `tight` (one channel, only just), `limited_by` (`"speed"` | `"memory"` |
+`"encoder"`), `single_speed`/`total_speed` (× real time) and `stream_memory_mb`.
+
+**DELETE** `/api/system/benchmark` — stop the running test.
 
 ### Set update channel
 

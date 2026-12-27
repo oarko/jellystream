@@ -1,7 +1,7 @@
 """
-System/version info and update-availability check.
+System/version info, update-availability check, and performance test.
 
-Deliberately read-only. The running service's own code tree is intentionally
+Deliberately read-only as far as updates go. The running service's own code tree is intentionally
 NOT writable by the account these endpoints run under (see deploy/README.md
 "Permissions model") — actually applying an update means pulling new code,
 which is done by running ./update.sh as the admin (who owns the tree), not
@@ -13,14 +13,17 @@ whether something newer exists upstream, plus persist which branch
 import asyncio
 import re
 from pathlib import Path
-from typing import Optional
+from typing import List, Optional
 
 import aiohttp
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
+from app.api.channels import _validate_transcode_settings
 from app.core.config import settings
 from app.core.logging_config import get_logger
+from app.services import benchmark
+from app.services.stream_proxy import active_viewers
 
 logger = get_logger(__name__)
 router = APIRouter()
@@ -203,3 +206,59 @@ def _update_env_file(key: str, value: str) -> None:
         lines[-1] += "\n"
     lines.append(f"{key}={value}\n")
     env_path.write_text("".join(lines))
+
+
+# ── Hardware detection and performance test ──────────────────────────────────
+
+class BenchmarkRequest(BaseModel):
+    encoders: List[str]                 # ids from GET /hardware
+    max_height: int = Field(1080, ge=240, le=2160)
+    output_aspect: str = "16:9"
+    output_fps: str = "24000/1001"
+    output_audio: str = "stereo"
+    output_range: str = "sdr"
+    preset: str = "veryfast"
+    force: bool = False                 # run even though someone is watching
+
+
+@router.get("/hardware")
+async def get_hardware():
+    """CPU, GPUs and ffmpeg abilities, with a plain explanation of any GPU that can't be used."""
+    return await benchmark.detect_hardware()
+
+
+@router.get("/benchmark")
+async def get_benchmark():
+    """Progress of the running performance test and the latest report."""
+    return benchmark.benchmark_status()
+
+
+@router.post("/benchmark", status_code=202)
+async def start_benchmark(req: BenchmarkRequest):
+    """Test how many channels each chosen encoder can stream with these settings."""
+    # hwaccel is implied by the encoders, so the "HDR needs a GPU" rule doesn't apply here.
+    _validate_transcode_settings(
+        req.preset, None, req.output_fps, req.output_audio, req.output_range, req.output_aspect,
+    )
+    viewers = active_viewers()
+    if viewers and not req.force:
+        raise HTTPException(
+            status_code=409,
+            detail=f"{viewers} viewer(s) are watching. The test uses the whole machine, so their "
+                   f"playback may stutter and the results will be too low.",
+        )
+    opts = req.model_dump(exclude={"encoders", "force"})
+    try:
+        await benchmark.start_benchmark(req.encoders, opts)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except RuntimeError as exc:
+        raise HTTPException(status_code=423, detail=str(exc))
+    return {"message": "Performance test started"}
+
+
+@router.delete("/benchmark")
+async def cancel_benchmark():
+    """Stop the running performance test."""
+    await benchmark.stop_benchmark()
+    return {"message": "Performance test stopped"}

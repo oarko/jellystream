@@ -2,6 +2,9 @@
 
 ## Project Overview
 
+**This is general-purpose software.** Design options and defaults for many people's hardware and
+displays, not for one particular server. Prefer a setting plus a way to test it over a hard limit.
+
 **JellyStream** is a virtual TV channel generator built on top of Jellyfin. It creates 24/7 streaming channels with scheduled programming, generates M3U playlists and XMLTV EPG data, and proxies video through ffmpeg with time-offset support so viewers always tune in mid-show at the correct position — just like a real TV channel.
 
 ### Core Concept
@@ -73,10 +76,12 @@ jellystream/
 │   │   ├── channel_library.py
 │   │   ├── collection.py        # Collection entity
 │   │   ├── collection_item.py   # Items within a collection
+│   │   ├── channel_series.py    # In-order series chosen per channel + saved progress
 │   │   ├── genre_filter.py
 │   │   └── schedule_entry.py
 │   ├── services/         # Business logic services
 │   │   ├── collection_service.py  # NFO/thumbnail enrichment + file verify
+│   │   ├── episode_order.py       # Multi-part / combined-file / in-order rules (no I/O)
 │   │   ├── schedule_generator.py  # Genre-based schedule builder + NFO parsing
 │   │   ├── stream_proxy.py        # ffmpeg stream proxy with offset
 │   │   └── scheduler.py           # APScheduler background jobs
@@ -126,13 +131,20 @@ jellystream/
 - channel_number: String(10) nullable  # e.g. "100.1"
 - enabled: Boolean default=True
 - schedule_type: String(20) default="genre_auto"  # "manual" | "genre_auto"
+- keep_parts_together: Boolean default=True  # multi-part episodes back to back
+- episode_order: String(20) default="shuffle"  # "shuffle" | "selected" | "in_order"
 - tuner_host_id: String(255) nullable
 - listing_provider_id: String(255) nullable
 - schedule_generated_through: DateTime nullable
-- transcode_max_height: Integer nullable default=1080  # NULL/0 = no downscale
+- transcode_max_height: Integer nullable default=1080  # exact output height; NULL/0 = 1080
 - transcode_preset: String(20) default="veryfast"
-- normalize_output: Boolean default=False  # one fixed output format for every entry
-- output_fps: String(20) default="24000/1001"  # used when normalize_output is on
+- normalize_output: Boolean  # unused (the fixed output format is permanent now)
+- output_fps: String(20) default="24000/1001"
+- output_audio: String(20) default="stereo"  # "stereo" | "5.1"
+- output_range: String(10) default="sdr"  # "sdr" | "hdr" (HDR10 HEVC, needs hwaccel or allow_cpu_hdr)
+- output_aspect: String(10) default="16:9"  # "16:9" | "4:3" (CRT displays)
+- allow_cpu_hdr: Boolean default=False  # HDR conversion/encoding on the CPU
+- hdr_only: Boolean default=False  # hdr channels: schedule only HDR titles
 - hwaccel: String(20) default="none"  # "none" | "vaapi" | "qsv" | "nvenc"
 - hwaccel_device: String(255) nullable  # e.g. "/dev/dri/renderD128"
 - bug_image_path: String(500) nullable  # uploaded on-screen graphic image
@@ -182,6 +194,7 @@ jellystream/
 - content_rating: String(20) nullable   # <mpaa> from .nfo
 - thumbnail_path: Text nullable   # absolute path to .jpg sidecar
 - air_date: String(20) nullable   # "YYYY-MM-DD" from <aired> in .nfo
+- series_key: String(255) nullable  # set only on entries scheduled as "next in order"
 - created_at: DateTime server_default
 # Index on (channel_id, start_time) for fast EPG lookups
 ```
@@ -239,7 +252,9 @@ See [docs/API.md](docs/API.md) for comprehensive documentation.
 - `POST /api/channels/` — Create channel (JSON body: CreateChannelRequest)
 - `PUT /api/channels/{id}` — Update channel (JSON body: UpdateChannelRequest)
 - `DELETE /api/channels/{id}` — Delete channel (cascades all related data)
+- `GET /api/channels/{id}/series` — Shows in the channel's pool (for the in-order picker)
 - `POST /api/channels/{id}/generate-schedule?days=7&reset=true` — Regenerate schedule
+  (`&restart_series=true` also sends in-order shows back to their first episode)
 - `POST /api/channels/{id}/register-livetv` — Register global M3U+XMLTV with Jellyfin
 - `POST /api/channels/{id}/unregister-livetv` — Remove Jellyfin registration
 - `GET /api/channels/{id}/bug-image` — Serve the uploaded on-screen graphic image (for UI preview)
@@ -299,6 +314,7 @@ applying an update is never exposed here.
 - `GET /api/system/version` — current git branch/commit/commit_date/dirty + the configured `channel`
 - `GET /api/system/update-check?channel=main|nightly` — compares local HEAD against that branch's tip
   on GitHub (via the public REST API — no local git fetch); omit `channel` to use the saved one
+- `GET /api/system/hardware`, `GET|POST|DELETE /api/system/benchmark` — performance test
 - `PUT /api/system/update-channel` — body `{"channel": "main"|"nightly"}`; persists to `.env`
   (`UPDATE_CHANNEL`) and takes effect immediately for this process (no restart needed to read it back)
 
@@ -328,9 +344,16 @@ class CreateChannelRequest(BaseModel):
     libraries: List[LibraryConfig] = []
     genre_filters: Optional[List[GenreFilterConfig]] = None
     collection_sources: Optional[List[CollectionSourceConfig]] = None
+    keep_parts_together: bool = True
+    episode_order: str = "shuffle"      # | "selected" | "in_order"
+    ordered_series: Optional[List[OrderedSeriesConfig]] = None  # {series_key, series_name}
     transcode_max_height: Optional[int] = 1080
-    normalize_output: bool = False
     output_fps: str = "24000/1001"      # | "25" | "30000/1001" | "60000/1001"
+    output_audio: str = "stereo"        # | "5.1"
+    output_range: str = "sdr"           # | "hdr" (400 unless hwaccel or allow_cpu_hdr is set)
+    output_aspect: str = "16:9"         # | "4:3"
+    allow_cpu_hdr: bool = False
+    hdr_only: bool = False
     transcode_preset: str = "veryfast"
     hwaccel: str = "none"
     hwaccel_device: Optional[str] = None
@@ -351,7 +374,8 @@ class UpdateChannelRequest(BaseModel):
     name, description, channel_number, enabled, channel_type, schedule_type
     libraries, genre_filters, collection_sources: Optional[...] = None
     transcode_max_height, transcode_preset, hwaccel, hwaccel_device: Optional[...] = None
-    normalize_output, output_fps: Optional[...] = None
+    output_fps, output_audio, output_range, hdr_only, output_aspect, allow_cpu_hdr: Optional[...] = None
+    keep_parts_together, episode_order, ordered_series: Optional[...] = None
     bug_enabled, bug_position, bug_interval_seconds, bug_duration_seconds: Optional[...] = None
     bug_scale_percent, bug_max_height_percent, bug_opacity_percent: Optional[...] = None
     logo_use_bug_image: Optional[bool] = None
@@ -782,18 +806,62 @@ on elements it may have already destroyed).
   YUV pixels tagged `gbr` are contradictory (seen on South Park files) and play back green in
   clients that honour the tag. `_color_tag_filter()` relabels them with `setparams` (bt709 for
   HD, smpte170m for SD) and the file path is logged as a WARNING. Correct tags are left alone
-- **Fixed output format** (`normalize_output`, per channel, default off): converts every entry to
-  one 16:9 canvas (`transcode_max_height`, or 1080 if unset), constant `output_fps`, 8-bit bt709
-  and 48 kHz stereo. Meant for clients that disconnect when resolution/bit depth/frame rate
-  changes between entries. Letterboxes, never stretches (`dar` handles anamorphic sources)
+- **Fixed output format** (was optional here, permanent since Phase 3.0): converts every entry to
+  one canvas (16:9, or 4:3 since Phase 3.1) and constant `output_fps`. Letterboxes, never stretches (`dar` handles
+  anamorphic sources)
 - Unlabelled sources are given a colour matrix before the bt709 conversion — `scale` assumes
   bt601 for unlabelled input, which would shift the colours of HD files
-- **No HDR tone mapping yet**: HDR sources on a normalized channel look washed out
 - `_ContinuityFixer` (always on) renumbers MPEG-TS continuity counters in `_broadcast()`, since
   each entry's ffmpeg restarts them at 0, which clients see as packet loss at every boundary
 
+### ✅ Phase 2.9 — Multi-Part Episodes + In-Order Series (complete)
+- All rules live in `app/services/episode_order.py`: no I/O, and nothing Jellyfin-specific beyond
+  `episode_from_item()` (Emby uses the same field names; Plex needs its own adapter). Checked
+  against a real 7,300-episode library — most rules exist because of a file found there
+- **Multi-part** (`keep_parts_together`, default on): a "(1)" is joined to the *adjacent* "(2)",
+  including season finale → next opener. Titles needn't match ("Improbable Cause (1)" →
+  "The Die Is Cast (2)"), and an unnumbered first half counts if the titles do ("My Finale" →
+  "My Finale: Part 2"). Same-titled parts that aren't adjacent are deliberately not joined
+- **Combined files**: the range comes from the filename first, then `IndexNumberEnd`, which is
+  only believed if the runtime fits — Jellyfin reads "S08E01 - x265" as episodes 1-265. Episodes
+  inside a combined file are not scheduled separately. A "(1)" running ≥1.6x its "(2)" is treated
+  as already containing it (seen on TNG's "The Best of Both Worlds")
+- **In order** (`episode_order`): shows stay mixed; when the shuffle lands on an in-order show its
+  *next* episode is used. Specials go last; the show wraps after its final episode
+- **Position** comes from the last `schedule_entries` row with that `series_key`. A reset deletes
+  those rows, so `save_series_progress()` first stores the last *fully aired* episode in
+  `channel_series_progress`
+
+### ✅ Phase 3.0 — One Fixed Format per Channel, 5.1, HDR (complete)
+- The fixed output format is no longer optional: long-running tests showed playback stops at
+  format changes on channels without it and never on channels with it. "Max Resolution" became
+  "Channel Resolution" (same `transcode_max_height` column, now an exact size)
+- `output_audio`: `-ac 2`/`-ac 6` — ffmpeg downmixes surround, and puts stereo on FL/FR only
+- **HDR conversion uses the GPU unless `allow_cpu_hdr` is on**: many CPUs can't convert 4K HDR in real
+  time, so it's opt-in (zscale + libx264/libx265). `libplacebo` (Vulkan) scales and converts in
+  one pass, in either direction, taking/returning system-memory frames, so padding and the bug
+  overlay are unchanged. Its Vulkan device is *derived* from the VAAPI/CUDA one: same GPU as the
+  encoder, and a clean failure instead of silently using a software Vulkan driver
+- `_filter_by_range()` (schedule_generator): channels with neither `hwaccel` nor `allow_cpu_hdr` leave HDR titles out;
+  `hdr_only` keeps only them. If the GPU fails mid-play on an SDR channel, the libx264 tier
+  tone-maps with zscale (right colours, probably too slow for 4K)
+- **HDR channels** (`output_range="hdr"`): HEVC Main10 PQ for everything. Software tier only with `allow_cpu_hdr`. The bug
+  image is mapped to PQ (`_pq_from_sdr`), otherwise white would show at peak HDR brightness
+- Needs `mesa-vulkan-drivers` (Intel/AMD) and render-node access for the service user. In an LXC
+  container the device's gid must match the container's `render` group
+- `_MAX_FAILED_ENTRIES`: 5 entries in a row with no output stops the channel, instead of racing
+  through the schedule. Bitrate cap depends on output (`_video_bitrate`): 8 Mb/s, more for 4K
+
+### ✅ Phase 3.1 — Performance Test, 4:3 Output, CPU HDR (complete)
+- `app/services/benchmark.py` + `pages/performance.php`: detects encoders (explaining any GPU the
+  service user can't open) and measures how many channels each can stream. Runs the real
+  `_build_ffmpeg_cmd()` output without `-re`, first one copy, then several together, since one
+  stream rarely fills a machine. Estimate = total speed × 0.8, capped by free memory
+- Refuses to start while someone is watching unless forced. Clips and the last report live in
+  `data/benchmark/` (git-ignored, otherwise `update.sh` would see a dirty tree)
+- `output_aspect`: `_canvas()` gives square-pixel 4:3 or 16:9; other shapes get bars, never cropped
+
 ### 🚧 Planned (Phase 3+)
-- HDR → SDR tone mapping for normalized channels
 - Channel dashboard with "now playing" and "up next"
 - Episode/movie deselection per channel
 - Filler content: commercials, bumpers, static image, next-show-immediate
@@ -846,9 +914,9 @@ Built by `_build_ffmpeg_cmd` (software path shown; VAAPI/QSV/NVENC swap the code
 ```
 ffmpeg -ss {offset} -re -probesize 262144 -analyzeduration 1000000 -fflags nobuffer
        -i {source} -map 0:v:0 -map 0:a:0
-       -vf scale=-2:min({max_height},ih) -c:v libx264 -preset {preset} -tune zerolatency
+       -vf {_output_filters: fps, scale, pad, format, bt709 tags} -c:v libx264 -preset {preset} -tune zerolatency
        -crf 20 -force_key_frames expr:gte(t,n_forced*2) -maxrate 8000k -bufsize 4000k
-       -c:a aac -b:a 192k -ac 2
+       -c:a aac -b:a 192k -ac 2 -ar 48000        # 384k / -ac 6 for 5.1
        [-output_ts_offset {seconds}] -f mpegts -loglevel warning pipe:1
 ```
 `-re` is essential: without it ffmpeg encodes as fast as the hardware allows and only

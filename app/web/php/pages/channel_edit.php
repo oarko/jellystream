@@ -280,19 +280,83 @@ $public_url_is_local = in_array(
             <div class="genre-loading" id="genre-loading"></div>
         </div>
 
+        <!-- Episode Order -->
+        <div id="order-section">
+            <?php
+            $ep_order   = $channel['episode_order'] ?? 'shuffle';
+            $keep_parts = $channel['keep_parts_together'] ?? true;
+            ?>
+            <h2 style="margin-top:24px;">Episode Order</h2>
+            <div class="form-group">
+                <label>Which episode of a show comes next</label>
+                <select id="ch-episode-order" onchange="onEpisodeOrderChange()">
+                    <option value="shuffle"  <?php echo ($ep_order === 'shuffle')  ? 'selected' : ''; ?>>Random episodes</option>
+                    <option value="selected" <?php echo ($ep_order === 'selected') ? 'selected' : ''; ?>>In order for the shows I choose, random for the rest</option>
+                    <option value="in_order" <?php echo ($ep_order === 'in_order') ? 'selected' : ''; ?>>In order for every show</option>
+                </select>
+                <div class="hint">
+                    Shows and movies are still mixed together. A show playing in order moves on one
+                    episode each time it comes up, and starts over after its last one. Specials play
+                    after the final season.
+                </div>
+            </div>
+            <div class="form-group" id="ordered-series-group" <?php echo ($ep_order === 'selected') ? '' : 'hidden'; ?>>
+                <label>Shows to play in order</label>
+                <ul class="lib-list" id="ordered-series-list">
+                    <?php foreach (($channel['ordered_series'] ?? []) as $os): ?>
+                    <li class="lib-item"
+                        data-key="<?php echo htmlspecialchars($os['series_key']); ?>"
+                        data-name="<?php echo htmlspecialchars($os['series_name']); ?>">
+                        <span class="lib-name"><?php echo htmlspecialchars($os['series_name']); ?></span>
+                        <button type="button" onclick="removeOrderedSeries(this)">✕</button>
+                    </li>
+                    <?php endforeach; ?>
+                </ul>
+                <?php if ($is_edit): ?>
+                <div class="add-row">
+                    <select id="ordered-series-picker">
+                        <option value="">— Loading shows… —</option>
+                    </select>
+                    <button type="button" onclick="addOrderedSeries()">+ Add Show</button>
+                </div>
+                <div class="hint">Lists the shows from this channel's saved libraries, collections and genres.</div>
+                <?php else: ?>
+                <div class="hint">Save the channel first, then come back here to choose shows.</div>
+                <?php endif; ?>
+            </div>
+            <div class="form-group">
+                <div class="toggle-row">
+                    <label class="switch">
+                        <input type="checkbox" id="ch-keep-parts" <?php echo $keep_parts ? 'checked' : ''; ?>>
+                        <span class="slider"></span>
+                    </label>
+                    <label for="ch-keep-parts">Play multi-part episodes back to back</label>
+                </div>
+                <div class="hint">
+                    Keeps "Part 1" and "Part 2" together, even across seasons. Also stops episodes
+                    you have more than one copy of from coming up more often.
+                </div>
+            </div>
+            <div class="hint">Changes here apply to newly generated schedule. Save, then use Regenerate Schedule to apply them right away.</div>
+        </div>
+
         <!-- Transcode Settings -->
         <h2 style="margin-top:24px;">Transcode Settings</h2>
         <div class="hint" style="margin-bottom:12px;">
-            Controls the ffmpeg command used to stream this channel. Tune these if
-            playback is struggling to keep up (e.g. 4K sources) or to offload
-            encoding to a GPU.
+            Everything on the channel is converted to the one format chosen here, because
+            players stop when the format changes between shows. Not sure what your machine can
+            handle? <a href="performance.php" style="color:#00A4DC;">Run the performance test</a>.
         </div>
         <?php
-        $tc_max_height = $channel['transcode_max_height'] ?? 1080;
+        $tc_max_height = ($channel['transcode_max_height'] ?? 0) ?: 1080;
         $tc_preset     = $channel['transcode_preset'] ?? 'veryfast';
         $tc_hwaccel    = $channel['hwaccel'] ?? 'none';
         $tc_hw_device  = $channel['hwaccel_device'] ?? '';
-        $tc_normalize  = !empty($channel['normalize_output']);
+        $tc_audio      = $channel['output_audio'] ?? 'stereo';
+        $tc_range      = $channel['output_range'] ?? 'sdr';
+        $tc_hdr_only   = !empty($channel['hdr_only']);
+        $tc_cpu_hdr    = !empty($channel['allow_cpu_hdr']);
+        $tc_aspect     = $channel['output_aspect'] ?? '16:9';
         $tc_fps        = $channel['output_fps'] ?? '24000/1001';
         $fps_options   = [
             '24000/1001' => '23.976 fps (most movies and TV)',
@@ -301,16 +365,16 @@ $public_url_is_local = in_array(
             '60000/1001' => '59.94 fps (smoothest for mixed content, most CPU)',
         ];
         $height_options = [
-            0    => 'No limit — pass through source resolution',
             2160 => '2160p (4K)',
             1080 => '1080p',
             720  => '720p',
-            480  => '480p',
+            576  => '576p (PAL standard definition)',
+            480  => '480p (NTSC standard definition)',
         ];
         $preset_options = ['ultrafast', 'superfast', 'veryfast', 'faster', 'fast', 'medium'];
         ?>
         <div class="form-group">
-            <label>Max Resolution</label>
+            <label>Channel Resolution</label>
             <select id="ch-tc-max-height">
                 <?php foreach ($height_options as $val => $label): ?>
                 <option value="<?php echo $val; ?>" <?php echo (intval($tc_max_height) === $val) ? 'selected' : ''; ?>>
@@ -318,25 +382,62 @@ $public_url_is_local = in_array(
                 </option>
                 <?php endforeach; ?>
             </select>
-            <div class="hint">Sources taller than this are scaled down; shorter sources are left alone (unless Fixed Output Format is on).</div>
+            <div class="hint">
+                Every show is scaled to this size. 4K takes much more work than 1080p, even for
+                shows that aren't 4K.
+            </div>
         </div>
         <div class="form-group">
-            <div class="toggle-row">
-                <label class="switch">
-                    <input type="checkbox" id="ch-tc-normalize" onchange="onNormalizeChange()" <?php echo $tc_normalize ? 'checked' : ''; ?>>
-                    <span class="slider"></span>
-                </label>
-                <label for="ch-tc-normalize">Fixed Output Format</label>
-            </div>
+            <label>Aspect Ratio</label>
+            <select id="ch-tc-aspect">
+                <option value="16:9" <?php echo ($tc_aspect === '16:9') ? 'selected' : ''; ?>>16:9 (widescreen TVs)</option>
+                <option value="4:3"  <?php echo ($tc_aspect === '4:3')  ? 'selected' : ''; ?>>4:3 (CRT and older displays)</option>
+            </select>
+            <div class="hint">Shows with a different shape get black bars. The picture is never stretched or cropped.</div>
+        </div>
+        <div class="form-group">
+            <label>Audio</label>
+            <select id="ch-tc-audio">
+                <option value="stereo" <?php echo ($tc_audio === 'stereo') ? 'selected' : ''; ?>>Stereo</option>
+                <option value="5.1"    <?php echo ($tc_audio === '5.1')    ? 'selected' : ''; ?>>5.1 surround</option>
+            </select>
             <div class="hint">
-                Turn this on if playback stops when one show ends and the next begins.
-                Everything is converted to one 16:9 picture size (the Max Resolution above,
-                or 1080p if there is no limit), adding black bars where needed, so the
-                stream never changes format between shows. Uses more CPU for small sources.
-                HDR movies may look washed out.
+                Stereo mixes surround sound down to two channels. 5.1 plays stereo shows from the
+                front left and right speakers.
             </div>
         </div>
-        <div class="form-group" id="ch-tc-fps-group" <?php echo $tc_normalize ? '' : 'hidden'; ?>>
+        <div class="form-group">
+            <label>Picture</label>
+            <select id="ch-tc-range" onchange="onHwaccelChange()">
+                <option value="sdr" <?php echo ($tc_range === 'sdr') ? 'selected' : ''; ?>>SDR (plays everywhere)</option>
+                <option value="hdr" <?php echo ($tc_range === 'hdr') ? 'selected' : ''; ?>>HDR10 (needs HDR-capable players)</option>
+            </select>
+            <div class="hint" id="ch-tc-range-hint"></div>
+        </div>
+        <div class="form-group" id="ch-tc-cpu-hdr-group" hidden>
+            <div class="toggle-row">
+                <label class="switch">
+                    <input type="checkbox" id="ch-tc-cpu-hdr" onchange="onHwaccelChange()" <?php echo $tc_cpu_hdr ? 'checked' : ''; ?>>
+                    <span class="slider"></span>
+                </label>
+                <label for="ch-tc-cpu-hdr">Convert HDR on the CPU</label>
+            </div>
+            <div class="hint">
+                For fast CPUs. Playback will stutter if yours can't keep up: check the
+                "4K HDR movie" result in the performance test first.
+            </div>
+        </div>
+        <div class="form-group" id="ch-tc-hdr-only-group" hidden>
+            <div class="toggle-row">
+                <label class="switch">
+                    <input type="checkbox" id="ch-tc-hdr-only" <?php echo $tc_hdr_only ? 'checked' : ''; ?>>
+                    <span class="slider"></span>
+                </label>
+                <label for="ch-tc-hdr-only">Only schedule HDR titles</label>
+            </div>
+            <div class="hint">When off, SDR shows are mixed in and shown at normal brightness. Regenerate the schedule after changing this.</div>
+        </div>
+        <div class="form-group">
             <label>Output Frame Rate</label>
             <select id="ch-tc-fps">
                 <?php foreach ($fps_options as $val => $label): ?>
@@ -367,8 +468,8 @@ $public_url_is_local = in_array(
                 <option value="nvenc" <?php echo ($tc_hwaccel === 'nvenc') ? 'selected' : ''; ?>>NVIDIA NVENC</option>
             </select>
             <div class="hint">
-                Offloads decode/encode to a GPU, freeing up CPU for other streams.
-                For an Intel Arc GPU, VAAPI is the recommended starting point on Linux.
+                Offloads encoding and HDR conversion to a GPU, freeing up CPU for other streams.
+                VAAPI is the recommended starting point for Intel and AMD GPUs on Linux.
                 If a hardware encode fails to start, this stream automatically retries
                 once in software rather than skipping the content.
             </div>
@@ -535,11 +636,17 @@ $public_url_is_local = in_array(
                 <button class="btn btn-secondary" onclick="regenerateSchedule()" id="regen-btn">
                     ↺ Regenerate Schedule (7 days)
                 </button>
+                <?php if (($channel['episode_order'] ?? 'shuffle') !== 'shuffle'): ?>
+                <button class="btn btn-secondary" onclick="regenerateSchedule(true)">
+                    ⏮ Regenerate and restart shows from the beginning
+                </button>
+                <?php endif; ?>
                 <span id="regen-status" style="font-size:13px;color:#888;"></span>
             </div>
             <div class="hint" style="margin-top:8px;">
                 Clears and rebuilds the schedule from scratch using the current library and genre settings.
-                Run this after changing libraries or genre filters.
+                Run this after changing libraries, genre filters or episode order. Shows playing in
+                order carry on after the last episode that finished airing.
             </div>
         </div>
         <?php endif; ?>
@@ -693,14 +800,78 @@ function onTypeChange() {
     filterLibraryPicker();
 }
 
-// ── Transcode settings ──────────────────────────────────────────────────────────
-function onNormalizeChange() {
-    document.getElementById('ch-tc-fps-group').hidden = !document.getElementById('ch-tc-normalize').checked;
+// ── Episode order ───────────────────────────────────────────────────────────────
+let channelSeriesLoaded = false;
+
+function onEpisodeOrderChange() {
+    const selected = document.getElementById('ch-episode-order').value === 'selected';
+    document.getElementById('ordered-series-group').hidden = !selected;
+    if (selected) loadChannelSeries();
 }
 
+async function loadChannelSeries() {
+    const picker = document.getElementById('ordered-series-picker');
+    if (!picker || channelSeriesLoaded) return;
+    channelSeriesLoaded = true;
+    try {
+        const resp = await fetch(`${API_BASE}/channels/${CHANNEL_ID}/series`);
+        const data = await resp.json();
+        if (!resp.ok) throw new Error(data.detail || resp.status);
+        picker.innerHTML = '<option value="">— Select a show —</option>';
+        data.series.forEach(s => {
+            const opt = document.createElement('option');
+            opt.value = s.series_key;
+            opt.dataset.name = s.series_name;
+            opt.textContent = `${s.series_name}${s.year ? ` (${s.year})` : ''} — ${s.episode_count} episodes`;
+            picker.appendChild(opt);
+        });
+    } catch (e) {
+        channelSeriesLoaded = false;  // allow another try
+        picker.innerHTML = '<option value="">— Could not load shows —</option>';
+    }
+}
+
+function addOrderedSeries() {
+    const picker = document.getElementById('ordered-series-picker');
+    const opt = picker.options[picker.selectedIndex];
+    if (!opt || !opt.value) return;
+    if (getOrderedSeries().some(s => s.series_key === opt.value)) return;
+
+    const li = document.createElement('li');
+    li.className = 'lib-item';
+    li.dataset.key  = opt.value;
+    li.dataset.name = opt.dataset.name;
+    li.innerHTML = `<span class="lib-name">${esc(opt.dataset.name)}</span>
+        <button type="button" onclick="removeOrderedSeries(this)">✕</button>`;
+    document.getElementById('ordered-series-list').appendChild(li);
+    picker.value = '';
+}
+
+function removeOrderedSeries(btn) {
+    btn.closest('li').remove();
+}
+
+function getOrderedSeries() {
+    return [...document.querySelectorAll('#ordered-series-list li')].map(li => ({
+        series_key:  li.dataset.key,
+        series_name: li.dataset.name,
+    }));
+}
+
+// ── Transcode settings ──────────────────────────────────────────────────────────
 function onHwaccelChange() {
-    const hwaccel = document.getElementById('ch-tc-hwaccel').value;
-    document.getElementById('ch-tc-device-group').hidden = (hwaccel === 'none');
+    const gpu = document.getElementById('ch-tc-hwaccel').value !== 'none';
+    const hdr = document.getElementById('ch-tc-range').value === 'hdr';
+    document.getElementById('ch-tc-device-group').hidden = !gpu;
+    const cpuHdr = document.getElementById('ch-tc-cpu-hdr').checked;
+    document.getElementById('ch-tc-hdr-only-group').hidden = !hdr;
+    document.getElementById('ch-tc-cpu-hdr-group').hidden = gpu;
+    document.getElementById('ch-tc-range-hint').textContent =
+        hdr && !gpu && !cpuHdr ? 'Choose a GPU under Hardware Acceleration below, or turn on Convert HDR on the CPU.'
+        : hdr       ? 'Streams as 10-bit HEVC. Players without HEVC support will not play this channel.'
+        : gpu       ? 'HDR movies are converted to SDR on the GPU.'
+        : cpuHdr    ? 'HDR movies are converted to SDR on the CPU.'
+        :             'HDR movies are left out of the schedule. To include them, use a GPU or convert them on the CPU.';
 }
 
 // ── On-screen graphic ("bug") ────────────────────────────────────────────────────
@@ -922,6 +1093,7 @@ function refreshGenreDropdown() {
 function toggleGenreSection() {
     const mode = document.getElementById('ch-schedule-type').value;
     document.getElementById('genre-section').style.display = mode === 'genre_auto' ? 'block' : 'none';
+    document.getElementById('order-section').style.display = mode === 'genre_auto' ? 'block' : 'none';
 }
 toggleGenreSection();
 
@@ -1076,7 +1248,8 @@ function getCollectionSources() {
 }
 
 // ── Regenerate Schedule ───────────────────────────────────────────────────────
-async function regenerateSchedule() {
+async function regenerateSchedule(restartSeries = false) {
+    if (restartSeries && !confirm('Rebuild the schedule and start every in-order show again from its first episode?')) return;
     const btn = document.getElementById('regen-btn');
     const status = document.getElementById('regen-status');
     btn.disabled = true;
@@ -1084,7 +1257,7 @@ async function regenerateSchedule() {
     status.textContent = 'Generating…';
 
     try {
-        const resp = await fetch(`${API_BASE}/channels/<?php echo (int)$channel_id; ?>/generate-schedule?days=7&reset=true`, {
+        const resp = await fetch(`${API_BASE}/channels/<?php echo (int)$channel_id; ?>/generate-schedule?days=7&reset=true&restart_series=${restartSeries}`, {
             method: 'POST',
         });
         const data = await resp.json();
@@ -1124,9 +1297,16 @@ async function saveChannel() {
         schedule_type:        document.getElementById('ch-schedule-type').value,
         libraries:            libs,
         genre_filters:        getGenreFilters(),
+        episode_order:        document.getElementById('ch-episode-order').value,
+        keep_parts_together:  document.getElementById('ch-keep-parts').checked,
+        ordered_series:       getOrderedSeries(),
         collection_sources:   colSrcs,
         transcode_max_height: parseInt(document.getElementById('ch-tc-max-height').value, 10),
-        normalize_output:     document.getElementById('ch-tc-normalize').checked,
+        output_audio:         document.getElementById('ch-tc-audio').value,
+        output_range:         document.getElementById('ch-tc-range').value,
+        hdr_only:             document.getElementById('ch-tc-hdr-only').checked,
+        allow_cpu_hdr:        document.getElementById('ch-tc-cpu-hdr').checked,
+        output_aspect:        document.getElementById('ch-tc-aspect').value,
         output_fps:           document.getElementById('ch-tc-fps').value,
         transcode_preset:     document.getElementById('ch-tc-preset').value,
         hwaccel:              document.getElementById('ch-tc-hwaccel').value,
@@ -1264,6 +1444,12 @@ function showLiveTVMsg(msg, ok) {
 // ── Initialisation ────────────────────────────────────────────────────────────
 // Filter the library picker based on current channel type
 filterLibraryPicker();
+
+// Show the picture hint and options matching the saved settings
+onHwaccelChange();
+
+// Load the show picker if this channel already plays chosen shows in order
+onEpisodeOrderChange();
 
 // Load collections into the collection source picker
 loadCollections();

@@ -56,6 +56,7 @@ async def init_db():
     import app.models.collection
     import app.models.collection_item
     import app.models.channel_collection_source
+    import app.models.channel_series
 
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
@@ -85,6 +86,14 @@ async def init_db():
         "ALTER TABLE channels ADD COLUMN logo_use_bug_image BOOLEAN DEFAULT 0",
         "ALTER TABLE channels ADD COLUMN normalize_output BOOLEAN DEFAULT 0",
         "ALTER TABLE channels ADD COLUMN output_fps VARCHAR(20) DEFAULT '24000/1001'",
+        "ALTER TABLE channels ADD COLUMN output_audio VARCHAR(20) DEFAULT 'stereo'",
+        "ALTER TABLE channels ADD COLUMN output_range VARCHAR(10) DEFAULT 'sdr'",
+        "ALTER TABLE channels ADD COLUMN hdr_only BOOLEAN DEFAULT 0",
+        "ALTER TABLE channels ADD COLUMN allow_cpu_hdr BOOLEAN DEFAULT 0",
+        "ALTER TABLE channels ADD COLUMN output_aspect VARCHAR(10) DEFAULT '16:9'",
+        "ALTER TABLE channels ADD COLUMN keep_parts_together BOOLEAN DEFAULT 1",
+        "ALTER TABLE channels ADD COLUMN episode_order VARCHAR(20) DEFAULT 'shuffle'",
+        "ALTER TABLE schedule_entries ADD COLUMN series_key VARCHAR(255)",
     ]
     for stmt in _migrations:
         try:

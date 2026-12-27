@@ -30,6 +30,18 @@ class Channel(Base):
     # "genre_auto" — auto-generated from library + genre filters
     schedule_type = Column(String(20), default="genre_auto", nullable=False)
 
+    # ── Episode ordering (auto schedules only) ─────────────────────────────────
+    # When true, the parts of a multi-part episode are scheduled back to back,
+    # and extra copies of one episode count as a single episode.
+    keep_parts_together = Column(Boolean, nullable=False, default=True)
+
+    # "shuffle"  — every episode is picked at random
+    # "selected" — series in channel_ordered_series play in order, rest shuffled
+    # "in_order" — every series plays in order
+    # Different shows are always mixed; this only affects which episode of a
+    # show comes up next.
+    episode_order = Column(String(20), nullable=False, default="shuffle")
+
     # Jellyfin Live TV registration IDs (set after registering with Jellyfin)
     tuner_host_id = Column(String(255), nullable=True)
     listing_provider_id = Column(String(255), nullable=True)
@@ -38,8 +50,10 @@ class Channel(Base):
     schedule_generated_through = Column(DateTime, nullable=True)
 
     # ── Transcode settings (per-channel ffmpeg tuning) ─────────────────────────
-    # Max output height in pixels; source is scaled down to fit (aspect kept).
-    # NULL or 0 = no downscale — pass the source's native resolution through.
+    # The channel's output height in pixels. Everything is converted to a
+    # picture (shaped by output_aspect) of exactly this size (black bars where needed), because clients
+    # stop playback if the stream changes format between entries.
+    # NULL or 0 = 1080.
     transcode_max_height = Column(Integer, nullable=True, default=1080)
 
     # libx264/QSV named preset controlling encode speed vs quality. Ignored
@@ -56,14 +70,34 @@ class Channel(Base):
     # for vaapi when a machine has more than one GPU. Blank = auto-detect.
     hwaccel_device = Column(String(255), nullable=True)
 
-    # When true, every entry is converted to one fixed output format (16:9
-    # canvas of transcode_max_height, constant output_fps, 8-bit bt709, 48 kHz
-    # stereo) so clients never see the stream change format between entries.
-    normalize_output = Column(Boolean, nullable=False, default=False)
+    # Unused: the fixed output format it used to switch on is now permanent.
+    # Still mapped because databases created while it was an option have it as
+    # NOT NULL without a default.
+    normalize_output = Column(Boolean, nullable=False, default=True)
 
-    # Constant frame rate used when normalize_output is on.
+    # Constant output frame rate.
     # One of: "24000/1001", "25", "30000/1001", "60000/1001".
     output_fps = Column(String(20), nullable=False, default="24000/1001")
+
+    # Shape of the output picture: "16:9" | "4:3" (e.g. for CRT displays).
+    # Anything of another shape gets black bars.
+    output_aspect = Column(String(10), nullable=False, default="16:9")
+
+    # "stereo" — surround sources are downmixed
+    # "5.1"    — stereo sources play from the front left/right speakers
+    output_audio = Column(String(20), nullable=False, default="stereo")
+
+    # "sdr" — H.264; HDR sources are tone-mapped
+    # "hdr" — HDR10 in HEVC; SDR sources are mapped into it
+    output_range = Column(String(10), nullable=False, default="sdr")
+
+    # On an "hdr" channel, only schedule titles that are HDR themselves.
+    hdr_only = Column(Boolean, nullable=False, default=False)
+
+    # Allow HDR conversion and HDR10 encoding on the CPU. Off by default because
+    # many CPUs can't do it in real time; without it (and without hwaccel) the
+    # channel leaves HDR titles out of its schedule and can't be "hdr".
+    allow_cpu_hdr = Column(Boolean, nullable=False, default=False)
 
     # ── On-screen graphic ("bug") ───────────────────────────────────────────────
     # Absolute path to the uploaded image (under LOGOS_PATH), or NULL if none

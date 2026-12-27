@@ -26,6 +26,12 @@ class CollectionSourceConfig(BaseModel):
     collection_name: str
 
 
+class OrderedSeriesConfig(BaseModel):
+    """A series that plays in episode order on a channel."""
+    series_key: str
+    series_name: str
+
+
 class CreateChannelRequest(BaseModel):
     """Request body for POST /api/channels/"""
     name: str
@@ -36,10 +42,18 @@ class CreateChannelRequest(BaseModel):
     libraries: List[LibraryConfig] = []
     genre_filters: Optional[List[GenreFilterConfig]] = None
     collection_sources: Optional[List[CollectionSourceConfig]] = None
+    # Episode ordering — see app/models/channel.py for field semantics
+    keep_parts_together: bool = True
+    episode_order: str = "shuffle"      # "shuffle" | "selected" | "in_order"
+    ordered_series: Optional[List[OrderedSeriesConfig]] = None  # used by "selected"
     # Transcode settings — see app/models/channel.py for field semantics
     transcode_max_height: Optional[int] = 1080
-    normalize_output: bool = False      # convert every entry to one fixed output format
-    output_fps: str = "24000/1001"      # frame rate used when normalize_output is on
+    output_fps: str = "24000/1001"      # constant output frame rate
+    output_audio: str = "stereo"        # "stereo" | "5.1"
+    output_aspect: str = "16:9"         # "16:9" | "4:3"
+    output_range: str = "sdr"           # "sdr" | "hdr" (HDR10; needs hwaccel or allow_cpu_hdr)
+    hdr_only: bool = False              # HDR channels: only schedule HDR titles
+    allow_cpu_hdr: bool = False         # do HDR work on the CPU when there's no GPU
     transcode_preset: str = "veryfast"
     hwaccel: str = "none"               # "none" | "vaapi" | "qsv" | "nvenc"
     hwaccel_device: Optional[str] = None
@@ -71,13 +85,19 @@ class UpdateChannelRequest(BaseModel):
     libraries: Optional[List[LibraryConfig]] = None
     genre_filters: Optional[List[GenreFilterConfig]] = None
     collection_sources: Optional[List[CollectionSourceConfig]] = None
+    # Episode ordering — omit to leave unchanged; takes effect for newly
+    # generated schedule entries, not ones already scheduled.
+    keep_parts_together: Optional[bool] = None
+    episode_order: Optional[str] = None
+    ordered_series: Optional[List[OrderedSeriesConfig]] = None
     # Transcode settings — omit (leave as null/absent) to leave unchanged.
-    # transcode_max_height is the one exception: since NULL in the database
-    # already means "no downscale", None here means "don't touch this field" —
-    # to explicitly clear an existing cap back to "no limit", send 0.
     transcode_max_height: Optional[int] = None
-    normalize_output: Optional[bool] = None
     output_fps: Optional[str] = None
+    output_audio: Optional[str] = None
+    output_range: Optional[str] = None
+    hdr_only: Optional[bool] = None
+    allow_cpu_hdr: Optional[bool] = None
+    output_aspect: Optional[str] = None
     transcode_preset: Optional[str] = None
     hwaccel: Optional[str] = None
     hwaccel_device: Optional[str] = None

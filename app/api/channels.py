@@ -14,7 +14,9 @@ from app.core.logging_config import get_logger
 from app.models.channel import Channel
 from app.models.channel_library import ChannelLibrary
 from app.models.channel_collection_source import ChannelCollectionSource
+from app.models.channel_series import ChannelOrderedSeries, ChannelSeriesProgress
 from app.models.genre_filter import GenreFilter
+from app.models.schedule_entry import ScheduleEntry
 from app.api.schemas import CreateChannelRequest, UpdateChannelRequest, RegisterLiveTVRequest
 
 logger = get_logger(__name__)
@@ -26,13 +28,55 @@ VALID_PRESETS = {"ultrafast", "superfast", "veryfast", "faster", "fast", "medium
 VALID_HWACCEL = {"none", "vaapi", "qsv", "nvenc"}
 # Kept in sync with app/services/stream_proxy.py _VALID_OUTPUT_FPS.
 VALID_OUTPUT_FPS = {"24000/1001", "25", "30000/1001", "60000/1001"}
+# Kept in sync with app/services/stream_proxy.py _OUTPUT_AUDIO.
+VALID_OUTPUT_AUDIO = {"stereo", "5.1"}
+VALID_OUTPUT_RANGES = {"sdr", "hdr"}
+# Kept in sync with app/services/stream_proxy.py _OUTPUT_ASPECTS.
+VALID_OUTPUT_ASPECTS = {"16:9", "4:3"}
+_DEFAULT_HEIGHT = 1080
 # Kept in sync with app/services/stream_proxy.py _BUG_POSITION_EXPR.
 VALID_BUG_POSITIONS = {"top-left", "top-right", "bottom-left", "bottom-right", "center"}
 
+VALID_EPISODE_ORDERS = {"shuffle", "selected", "in_order"}
+
+
+def _validate_episode_order(episode_order: str = None) -> None:
+    if episode_order is not None and episode_order not in VALID_EPISODE_ORDERS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid episode_order '{episode_order}'. Must be one of: {sorted(VALID_EPISODE_ORDERS)}",
+        )
+
 
 def _validate_transcode_settings(
-    preset: str = None, hwaccel: str = None, output_fps: str = None
+    preset: str = None, hwaccel: str = None, output_fps: str = None,
+    output_audio: str = None, output_range: str = None,
+    output_aspect: str = None, allow_cpu_hdr: bool = False,
 ) -> None:
+    """
+    hwaccel, output_range and allow_cpu_hdr are checked together: pass the
+    channel's resulting values.
+    """
+    if output_aspect is not None and output_aspect not in VALID_OUTPUT_ASPECTS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid output_aspect '{output_aspect}'. Must be one of: {sorted(VALID_OUTPUT_ASPECTS)}",
+        )
+    if output_audio is not None and output_audio not in VALID_OUTPUT_AUDIO:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid output_audio '{output_audio}'. Must be one of: {sorted(VALID_OUTPUT_AUDIO)}",
+        )
+    if output_range is not None and output_range not in VALID_OUTPUT_RANGES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid output_range '{output_range}'. Must be one of: {sorted(VALID_OUTPUT_RANGES)}",
+        )
+    if output_range == "hdr" and hwaccel == "none" and not allow_cpu_hdr:
+        raise HTTPException(
+            status_code=400,
+            detail="HDR output needs Hardware Acceleration, or 'Convert HDR on the CPU' turned on",
+        )
     if output_fps is not None and output_fps not in VALID_OUTPUT_FPS:
         raise HTTPException(
             status_code=400,
@@ -82,13 +126,19 @@ def _channel_to_dict(channel: Channel) -> dict:
         "enabled": channel.enabled,
         "channel_type": channel.channel_type,
         "schedule_type": channel.schedule_type,
+        "keep_parts_together": channel.keep_parts_together,
+        "episode_order": channel.episode_order,
         "tuner_host_id": channel.tuner_host_id,
         "listing_provider_id": channel.listing_provider_id,
         "schedule_generated_through": channel.schedule_generated_through,
         "transcode_max_height": channel.transcode_max_height,
         "transcode_preset": channel.transcode_preset,
-        "normalize_output": channel.normalize_output,
         "output_fps": channel.output_fps,
+        "output_audio": channel.output_audio,
+        "output_range": channel.output_range,
+        "output_aspect": channel.output_aspect,
+        "hdr_only": channel.hdr_only,
+        "allow_cpu_hdr": channel.allow_cpu_hdr,
         "hwaccel": channel.hwaccel,
         "hwaccel_device": channel.hwaccel_device,
         "bug_image_path": channel.bug_image_path,
@@ -136,6 +186,14 @@ async def _attach_relations(channel_id: int, d: dict, db: AsyncSession) -> dict:
     d["collection_sources"] = [
         {"collection_id": cs.collection_id, "collection_name": cs.collection_name}
         for cs in cs_result.scalars().all()
+    ]
+
+    os_result = await db.execute(
+        select(ChannelOrderedSeries).where(ChannelOrderedSeries.channel_id == channel_id)
+    )
+    d["ordered_series"] = [
+        {"series_key": s.series_key, "series_name": s.series_name}
+        for s in os_result.scalars().all()
     ]
     return d
 
@@ -195,7 +253,11 @@ async def create_channel(data: CreateChannelRequest, db: AsyncSession = Depends(
         f"schedule_type={data.schedule_type}, hwaccel={data.hwaccel}"
     )
 
-    _validate_transcode_settings(data.transcode_preset, data.hwaccel, data.output_fps)
+    _validate_transcode_settings(
+        data.transcode_preset, data.hwaccel, data.output_fps,
+        data.output_audio, data.output_range, data.output_aspect, data.allow_cpu_hdr,
+    )
+    _validate_episode_order(data.episode_order)
     _validate_bug_settings(
         data.bug_position, data.bug_interval_seconds,
         data.bug_duration_seconds, data.bug_scale_percent,
@@ -208,10 +270,16 @@ async def create_channel(data: CreateChannelRequest, db: AsyncSession = Depends(
         channel_number=data.channel_number,
         channel_type=data.channel_type,
         schedule_type=data.schedule_type,
-        transcode_max_height=(data.transcode_max_height or None),
+        keep_parts_together=data.keep_parts_together,
+        episode_order=data.episode_order,
+        transcode_max_height=(data.transcode_max_height or _DEFAULT_HEIGHT),
         transcode_preset=data.transcode_preset,
-        normalize_output=data.normalize_output,
         output_fps=data.output_fps,
+        output_audio=data.output_audio,
+        output_range=data.output_range,
+        hdr_only=data.hdr_only,
+        allow_cpu_hdr=data.allow_cpu_hdr,
+        output_aspect=data.output_aspect,
         hwaccel=data.hwaccel,
         hwaccel_device=(data.hwaccel_device or None),
         bug_enabled=data.bug_enabled,
@@ -250,6 +318,14 @@ async def create_channel(data: CreateChannelRequest, db: AsyncSession = Depends(
             channel_id=channel.id,
             collection_id=cs.collection_id,
             collection_name=cs.collection_name,
+        ))
+
+    # Persist in-order series
+    for s in (data.ordered_series or []):
+        db.add(ChannelOrderedSeries(
+            channel_id=channel.id,
+            series_key=s.series_key,
+            series_name=s.series_name,
         ))
 
     await db.commit()
@@ -297,7 +373,16 @@ async def update_channel(
         logger.warning(f"update_channel: channel {channel_id} not found")
         raise HTTPException(status_code=404, detail="Channel not found")
 
-    _validate_transcode_settings(data.transcode_preset, data.hwaccel, data.output_fps)
+    _validate_transcode_settings(
+        data.transcode_preset,
+        data.hwaccel if data.hwaccel is not None else channel.hwaccel,
+        data.output_fps,
+        data.output_audio,
+        data.output_range if data.output_range is not None else channel.output_range,
+        data.output_aspect,
+        data.allow_cpu_hdr if data.allow_cpu_hdr is not None else channel.allow_cpu_hdr,
+    )
+    _validate_episode_order(data.episode_order)
     _validate_bug_settings(
         data.bug_position, data.bug_interval_seconds,
         data.bug_duration_seconds, data.bug_scale_percent,
@@ -316,18 +401,27 @@ async def update_channel(
         channel.channel_type = data.channel_type
     if data.schedule_type is not None:
         channel.schedule_type = data.schedule_type
+    if data.keep_parts_together is not None:
+        channel.keep_parts_together = data.keep_parts_together
+    if data.episode_order is not None:
+        channel.episode_order = data.episode_order
 
-    # transcode_max_height: None means "leave unchanged" (can't tell an
-    # omitted field from an explicit null otherwise); send 0 to explicitly
-    # clear an existing cap back to "no limit".
     if data.transcode_max_height is not None:
-        channel.transcode_max_height = data.transcode_max_height or None
+        channel.transcode_max_height = data.transcode_max_height or _DEFAULT_HEIGHT
     if data.transcode_preset is not None:
         channel.transcode_preset = data.transcode_preset
-    if data.normalize_output is not None:
-        channel.normalize_output = data.normalize_output
     if data.output_fps is not None:
         channel.output_fps = data.output_fps
+    if data.output_audio is not None:
+        channel.output_audio = data.output_audio
+    if data.output_range is not None:
+        channel.output_range = data.output_range
+    if data.hdr_only is not None:
+        channel.hdr_only = data.hdr_only
+    if data.allow_cpu_hdr is not None:
+        channel.allow_cpu_hdr = data.allow_cpu_hdr
+    if data.output_aspect is not None:
+        channel.output_aspect = data.output_aspect
     if data.hwaccel is not None:
         channel.hwaccel = data.hwaccel
     if data.hwaccel_device is not None:
@@ -386,6 +480,17 @@ async def update_channel(
                 collection_name=cs.collection_name,
             ))
 
+    if data.ordered_series is not None:
+        await db.execute(
+            delete(ChannelOrderedSeries).where(ChannelOrderedSeries.channel_id == channel_id)
+        )
+        for s in data.ordered_series:
+            db.add(ChannelOrderedSeries(
+                channel_id=channel_id,
+                series_key=s.series_key,
+                series_name=s.series_name,
+            ))
+
     await db.commit()
     await db.refresh(channel)
     logger.info(f"update_channel: updated channel '{channel.name}' (id={channel_id})")
@@ -399,8 +504,8 @@ async def delete_channel(channel_id: int, db: AsyncSession = Depends(get_db)):
     """
     Delete a channel.
 
-    Cascades to channel_libraries, genre_filters, and schedule_entries
-    via database FK constraints.
+    Also removes everything that belongs to it: schedule, libraries, genre
+    filters, collection sources and series ordering.
     """
     logger.debug(f"delete_channel called: channel_id={channel_id}")
     result = await db.execute(select(Channel).where(Channel.id == channel_id))
@@ -413,6 +518,14 @@ async def delete_channel(channel_id: int, db: AsyncSession = Depends(get_db)):
     name = channel.name
     bug_path = channel.bug_image_path
     logo_path = channel.logo_image_path
+    # SQLite only applies ON DELETE CASCADE with foreign keys switched on, which
+    # this app doesn't do — remove these explicitly so a new channel that gets
+    # the same id can't inherit them.
+    for model in (
+        ScheduleEntry, ChannelLibrary, GenreFilter, ChannelCollectionSource,
+        ChannelOrderedSeries, ChannelSeriesProgress,
+    ):
+        await db.execute(delete(model).where(model.channel_id == channel_id))
     await db.delete(channel)
     await db.commit()
     for path, label in ((bug_path, "bug image"), (logo_path, "logo image")):
@@ -652,6 +765,28 @@ async def delete_logo_image(channel_id: int, db: AsyncSession = Depends(get_db))
     return {"message": "Image removed"}
 
 
+# ─── GET /api/channels/{channel_id}/series ───────────────────────────────────
+
+@router.get("/{channel_id}/series")
+async def get_channel_series(channel_id: int, db: AsyncSession = Depends(get_db)):
+    """
+    List the series this channel's saved sources and filters produce.
+
+    Used by the editor to pick which ones play in order. Fetches from Jellyfin,
+    so it can take a few seconds on a large library.
+    """
+    logger.debug(f"get_channel_series called: channel_id={channel_id}")
+    result = await db.execute(select(Channel.id).where(Channel.id == channel_id))
+    if result.scalar_one_or_none() is None:
+        raise HTTPException(status_code=404, detail="Channel not found")
+    try:
+        from app.services.schedule_generator import list_channel_series
+        return {"series": await list_channel_series(channel_id, db)}
+    except Exception as e:
+        logger.error(f"get_channel_series failed for {channel_id}: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=str(e))
+
+
 # ─── POST /api/channels/{channel_id}/generate-schedule ───────────────────────
 
 @router.post("/{channel_id}/generate-schedule")
@@ -659,6 +794,7 @@ async def trigger_schedule_generation(
     channel_id: int,
     days: int = 7,
     reset: bool = False,
+    restart_series: bool = False,
     db: AsyncSession = Depends(get_db)
 ):
     """
@@ -666,6 +802,9 @@ async def trigger_schedule_generation(
 
     With reset=true (default from UI): deletes all existing schedule entries
     and regenerates from now.  Without reset: appends from schedule_generated_through.
+
+    In-order series carry on after the last episode that fully aired. With
+    restart_series=true (needs reset=true) they start again from the beginning.
     """
     logger.debug(
         f"trigger_schedule_generation called: channel_id={channel_id}, days={days}, reset={reset}"
@@ -679,7 +818,8 @@ async def trigger_schedule_generation(
 
     if reset:
         from sqlalchemy import delete as sa_delete
-        from app.models.schedule_entry import ScheduleEntry
+        from app.services.schedule_generator import save_series_progress
+        await save_series_progress(channel, db, restart=restart_series)
         deleted = await db.execute(
             sa_delete(ScheduleEntry).where(ScheduleEntry.channel_id == channel_id)
         )

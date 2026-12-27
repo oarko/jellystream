@@ -42,10 +42,16 @@ _GAP_POLL_INTERVAL = 5
 _VALID_HWACCEL = {"none", "vaapi", "qsv", "nvenc"}
 _DEFAULT_VAAPI_DEVICE = "/dev/dri/renderD128"
 
-# Target video bitrate for hardware encoders, which don't support libx264's
-# -crf quality-based mode — kept equal to the software path's -maxrate so
-# quality is roughly comparable across backends.
-_HWACCEL_BITRATE = "8000k"
+def _video_bitrate(height: int, hevc: bool) -> int:
+    """
+    Video bitrate cap in kbit/s. Hardware encoders, which have no equivalent of
+    libx264's -crf, use it as their target too, so quality is roughly
+    comparable across backends. HEVC needs about two thirds of H.264's.
+    """
+    if height > 1080:
+        return 16000 if hevc else 24000
+    return 8000
+
 
 # nvenc's named presets (p1=fastest/lowest quality .. p7=slowest/highest
 # quality) don't share libx264's naming, unlike h264_qsv which accepts the
@@ -71,15 +77,29 @@ _BUG_POSITION_EXPR = {
 }
 
 
-# Frame rate used by normalized channels when none (or an invalid one) is set.
+# Frame rate used when a channel has none (or an invalid one) set.
 # Kept in sync with app/api/channels.py VALID_OUTPUT_FPS.
 _DEFAULT_OUTPUT_FPS = "24000/1001"
 _VALID_OUTPUT_FPS = {"24000/1001", "25", "30000/1001", "60000/1001"}
-# Canvas height for a normalized channel with no transcode_max_height.
+# Output height for a channel with no transcode_max_height.
 _DEFAULT_CANVAS_HEIGHT = 1080
+
+# Channel aspect ratio option. Kept in sync with app/api/channels.py
+# VALID_OUTPUT_ASPECTS.
+_OUTPUT_ASPECTS = {"16:9": 16 / 9, "4:3": 4 / 3}
+
+# Channel audio option → (channel count, AAC bitrate). ffmpeg does the
+# conversion: 5.1 → stereo is a proper downmix; stereo → 5.1 puts left/right on
+# the front left/right speakers and leaves the others silent.
+# Kept in sync with app/api/channels.py VALID_OUTPUT_AUDIO.
+_OUTPUT_AUDIO = {"stereo": (2, "192k"), "5.1": (6, "384k")}
 
 _HDR_TRANSFERS = {"smpte2084", "arib-std-b67"}
 _UNSET_COLOR = {None, "", "unknown", "unspecified", "reserved"}
+
+
+def _is_hdr(video_info: Optional[dict]) -> bool:
+    return (video_info or {}).get("color_transfer") in _HDR_TRANSFERS
 
 
 def _has_bad_color_tag(video_info: Optional[dict]) -> bool:
@@ -125,31 +145,98 @@ def _color_tag_filter(video_info: Optional[dict], fill_missing: bool = False) ->
     return "setparams=" + ":".join(parts)
 
 
-def _normalize_filters(max_height: Optional[int], fps: str, color_known: bool) -> list:
-    """
-    Filters that turn any input into one fixed output format: a 16:9 canvas
-    (letterboxed/pillarboxed, never stretched), constant frame rate, 8-bit
-    4:2:0, bt709.
-    """
+def _canvas(max_height: Optional[int], aspect: str = "16:9") -> tuple:
+    """The channel's fixed output size (width, height), always square pixels."""
     height = max_height if max_height and max_height > 0 else _DEFAULT_CANVAS_HEIGHT
     height -= height % 2
-    width = round(height * 16 / 9 / 2) * 2
+    return round(height * _OUTPUT_ASPECTS.get(aspect, 16 / 9) / 2) * 2, height
+
+
+def _needs_gpu_convert(video_info: Optional[dict], hwaccel: str, hdr_output: bool) -> bool:
+    """
+    True if this entry goes through libplacebo (Vulkan): HDR sources on an SDR
+    channel, and everything on an HDR one.
+    """
+    return hwaccel != "none" and (hdr_output or _is_hdr(video_info))
+
+
+def _output_filters(
+    video_info: Optional[dict], max_height: Optional[int], fps: str,
+    hdr_output: bool, gpu_convert: bool, aspect: str = "16:9",
+) -> list:
+    """
+    Filters that turn any input into the channel's one fixed output format: a
+    canvas of its aspect ratio (letterboxed/pillarboxed, never stretched),
+    constant frame rate, and either 8-bit bt709 (SDR) or 10-bit bt2020 PQ (HDR10).
+    """
+    width, height = _canvas(max_height, aspect)
     # dar accounts for non-square pixels, so anamorphic sources keep the
     # shape they are meant to be displayed in.
-    scale = (
-        f"scale=w=trunc(min({width}\\,{height}*dar)/2)*2"
+    size = (
+        f"w=trunc(min({width}\\,{height}*dar)/2)*2"
         f":h=trunc(min({height}\\,{width}/dar)/2)*2"
     )
-    if color_known:
-        scale += ":out_color_matrix=bt709:out_range=tv"
-    return [
-        f"fps={fps}",
-        scale,
+    if hdr_output:
+        pix_fmt = "yuv420p10le"
+        color = ("bt2020nc", "bt2020", "smpte2084")
+    else:
+        pix_fmt = "yuv420p"
+        color = ("bt709", "bt709", "bt709")
+
+    filters = []
+    # Label untagged files first: the converters below assume bt601 for
+    # unlabelled input, which would shift the colours of HD files.
+    if color_fix := _color_tag_filter(video_info, fill_missing=True):
+        filters.append(color_fix)
+    filters.append(f"fps={fps}")
+
+    if gpu_convert:
+        # Scales and converts between HDR and SDR in one GPU pass. Takes and
+        # returns ordinary system-memory frames. Dolby Vision metadata is
+        # ignored in favour of the HDR10 picture underneath it.
+        filters.append(
+            f"libplacebo={size}:format={pix_fmt}:colorspace={color[0]}"
+            f":color_primaries={color[1]}:color_trc={color[2]}:range=tv"
+            f":apply_dolbyvision=0"
+        )
+    elif hdr_output:
+        # npl puts SDR white at 203 nits; it has no effect on HDR sources.
+        filters += [
+            f"scale={size}",
+            "format=yuv420p10le",
+            "zscale=t=smpte2084:p=bt2020:m=bt2020nc:r=tv:npl=203",
+        ]
+    elif _is_hdr(video_info):
+        # Heavy on the CPU, so scaled first to run on as few pixels as possible.
+        filters += [
+            f"scale={size}",
+            "zscale=t=linear:npl=100",
+            "format=gbrpf32le",
+            "zscale=p=bt709",
+            "tonemap=tonemap=hable:desat=0",
+            "zscale=t=bt709:m=bt709:r=tv",
+        ]
+    else:
+        matrix = ":out_color_matrix=bt709:out_range=tv" if video_info else ""
+        filters.append(f"scale={size}{matrix}")
+
+    return filters + [
         f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2",
         "setsar=1",
-        "format=yuv420p",
-        "setparams=range=tv:colorspace=bt709:color_primaries=bt709:color_trc=bt709",
+        f"format={pix_fmt}",
+        f"setparams=range=tv:colorspace={color[0]}"
+        f":color_primaries={color[1]}:color_trc={color[2]}",
     ]
+
+
+def _pq_from_sdr() -> str:
+    """
+    lutrgb expression mapping an SDR channel value (0-255) to HDR10's PQ curve,
+    with SDR white at 203 nits. Without it a white logo on an HDR channel would
+    be shown at full HDR peak brightness.
+    """
+    y = "pow(203/10000*pow(val/255\\,2.4)\\,0.1593017578125)"
+    return f"255*pow((0.8359375+18.8515625*{y})/(1+18.6875*{y})\\,78.84375)"
 
 
 def _get_client() -> JellyfinClient:
@@ -320,8 +407,10 @@ def _build_ffmpeg_cmd(
     bug_max_height_percent: int = 30,
     bug_opacity_percent: int = 100,
     video_info: Optional[dict] = None,
-    normalize_output: bool = False,
     output_fps: str = _DEFAULT_OUTPUT_FPS,
+    output_audio: str = "stereo",
+    hdr_output: bool = False,
+    output_aspect: str = "16:9",
 ) -> list:
     """
     Build the ffmpeg command for one schedule entry.
@@ -347,8 +436,12 @@ def _build_ffmpeg_cmd(
         the running total of everything already sent on the channel so the
         timeline keeps moving forward across items.
 
-    max_height: scale down to this height (keeping aspect ratio) if the
-        source is taller; None or 0 = pass the native resolution through.
+    Every entry is converted to the same frame size, frame rate, bit depth,
+    colour and audio format: clients (Jellyfin included) stop playback when
+    the stream changes format between entries.
+
+    max_height: the channel's exact output height (1080 if unset). Smaller and
+        larger sources are both scaled to it, with black bars as needed.
     preset: libx264 speed/quality preset. Also accepted as-is by h264_qsv
         (which uses the same preset names); mapped to nvenc's p1-p7 scale
         for "nvenc"; ignored entirely for "vaapi", which has no equivalent.
@@ -391,14 +484,13 @@ def _build_ffmpeg_cmd(
         colorchannelmixer), so a PNG with partial transparency still gets
         proportionally more transparent instead of having its own alpha
         overridden outright.
-    video_info: the source's video stream as reported by _probe_media, used
-        to correct an impossible colour tag (see _has_bad_color_tag). None =
-        unknown, no correction.
-    normalize_output: convert every entry to the same frame size, frame rate,
-        bit depth, colour and audio format, so clients never see the stream
-        change format between entries. max_height becomes the exact output
-        height (1080 if unset) instead of an upper limit.
-    output_fps: constant frame rate used when normalize_output is set.
+    video_info: the source's video stream as reported by _probe_media. Used to
+        correct impossible or missing colour tags and to detect HDR. None =
+        unknown, treated as ordinary SDR.
+    output_fps: constant output frame rate.
+    output_audio: "stereo" or "5.1" (see _OUTPUT_AUDIO).
+    hdr_output: produce HDR10 (HEVC, 10-bit) instead of SDR H.264.
+    output_aspect: shape of the output picture, one of _OUTPUT_ASPECTS.
     """
     # When any -map is present ffmpeg disables automatic stream selection, so
     # we must map both video and audio explicitly.  If ffprobe identified a
@@ -414,13 +506,39 @@ def _build_ffmpeg_cmd(
         logger.warning(f"_build_ffmpeg_cmd: unrecognized hwaccel {hwaccel!r}, using software")
         hwaccel = "none"
 
-    scale_needed = bool(max_height and max_height > 0)
+    if output_aspect not in _OUTPUT_ASPECTS:
+        logger.warning(f"_build_ffmpeg_cmd: unrecognized output_aspect {output_aspect!r}, using 16:9")
+        output_aspect = "16:9"
+    if output_fps not in _VALID_OUTPUT_FPS:
+        logger.warning(
+            f"_build_ffmpeg_cmd: unrecognized output_fps {output_fps!r}, "
+            f"using {_DEFAULT_OUTPUT_FPS}"
+        )
+        output_fps = _DEFAULT_OUTPUT_FPS
+    if output_audio not in _OUTPUT_AUDIO:
+        logger.warning(f"_build_ffmpeg_cmd: unrecognized output_audio {output_audio!r}, using stereo")
+        output_audio = "stereo"
+
+    gpu_convert = _needs_gpu_convert(video_info, hwaccel, hdr_output)
     cmd = ["ffmpeg"]
 
     # ── Hardware device init (must precede -i). Needed whenever hwaccel is
     # set at all, even with hw_decode=False — the encoder still needs a
     # device context to allocate hardware surfaces on.
-    if hwaccel == "vaapi":
+    if gpu_convert:
+        # libplacebo runs on Vulkan. Deriving that device from the encoder's
+        # guarantees both use the same GPU, and fails cleanly (→ next fallback
+        # tier) rather than landing on a software Vulkan driver.
+        if hwaccel == "nvenc":
+            cmd += ["-init_hw_device", f"cuda=cu:{hwaccel_device or '0'}",
+                    "-init_hw_device", "vulkan=vk@cu"]
+        else:
+            cmd += ["-init_hw_device", f"vaapi=va:{hwaccel_device or _DEFAULT_VAAPI_DEVICE}"]
+            if hwaccel == "qsv":
+                cmd += ["-init_hw_device", "qsv=hw@va"]
+            cmd += ["-init_hw_device", "vulkan=vk@va"]
+        cmd += ["-filter_hw_device", "vk"]
+    elif hwaccel == "vaapi":
         cmd += ["-vaapi_device", hwaccel_device or _DEFAULT_VAAPI_DEVICE]
     elif hwaccel == "qsv":
         cmd += ["-init_hw_device", f"qsv=hw:{hwaccel_device or 'auto'}", "-filter_hw_device", "hw"]
@@ -463,49 +581,34 @@ def _build_ffmpeg_cmd(
     # after (getting hw-path frames back onto the GPU for encoding) — the bug
     # itself always lands on ordinary system-memory frames, between the two,
     # since overlay doesn't operate on GPU surfaces directly.
-    upload_filter = {"vaapi": "hwupload", "qsv": "hwupload", "nvenc": "hwupload_cuda"}.get(hwaccel)
-    scale_expr = f"scale=-2:min({max_height}\\,ih)" if scale_needed else None
-    # Bug compositing needs system-memory frames even when scaling alone
-    # wouldn't have required the hwdownload/hwupload round-trip.
-    sw_filters: list = []
-    color_fix = _color_tag_filter(video_info, fill_missing=normalize_output)
-    if color_fix:
-        sw_filters.append(color_fix)
-    if normalize_output:
-        if output_fps not in _VALID_OUTPUT_FPS:
-            logger.warning(
-                f"_build_ffmpeg_cmd: unrecognized output_fps {output_fps!r}, "
-                f"using {_DEFAULT_OUTPUT_FPS}"
-            )
-            output_fps = _DEFAULT_OUTPUT_FPS
-        sw_filters += _normalize_filters(max_height, output_fps, color_known=bool(video_info))
-    elif scale_expr:
-        sw_filters.append(scale_expr)
-    need_sw_frames = bool(sw_filters or bug_active)
+    if not gpu_convert:
+        upload = {"vaapi": ["hwupload"], "qsv": ["hwupload"], "nvenc": ["hwupload_cuda"]}.get(hwaccel)
+    elif hwaccel == "vaapi":
+        # Filters default to the Vulkan device here; go back to the VAAPI one
+        # it was derived from. (QSV/NVENC encoders take system frames directly.)
+        upload = ["hwupload=derive_device=vaapi"]
+    else:
+        upload = []
+    hw_format = "format=p010le" if hdr_output else "format=nv12"
+    sw_filters = _output_filters(
+        video_info, max_height, output_fps, hdr_output, gpu_convert, output_aspect
+    )
     pre_parts: list = []
     post_parts: list = []
 
     if hwaccel == "none":
         pre_parts = list(sw_filters)
     elif hw_decode:
-        # Frames are already GPU-resident from decode. Only round-trip
-        # through system memory if something needs it (scaling and/or the
-        # bug) — this is the most broadly-compatible way to scale (the
-        # alternative, scale_vaapi/vpp_qsv, has expression-syntax support
-        # that varies by driver) — the frame is small, so this costs little
-        # CPU next to the decode/encode work already offloaded to the GPU.
-        # If nothing needs system-memory frames, skip filtering entirely and
-        # stay fully GPU-resident end to end.
-        if need_sw_frames:
-            pre_parts = ["hwdownload", "format=nv12", *sw_filters]
-            post_parts = ["format=nv12", upload_filter]
+        # Frames are GPU-resident from decode; the filters above need them in
+        # system memory.
+        pre_parts = ["hwdownload", "format=nv12", *sw_filters]
+        post_parts = [hw_format, *upload]
     else:
-        # Software decode (hw_decode=False): frames start in system memory,
-        # so just scale (if needed) then upload once for the encoder — the
-        # bug, if active, composites directly onto these same frames with no
-        # extra round-trip needed.
+        # Software decode (hw_decode=False): frames start in system memory, so
+        # filter, then upload once for the encoder — the bug, if active,
+        # composites directly onto these same frames.
         pre_parts = list(sw_filters)
-        post_parts = ["format=nv12", upload_filter]
+        post_parts = [hw_format, *upload]
 
     if not bug_active:
         vf_parts = pre_parts + post_parts
@@ -545,15 +648,20 @@ def _build_ffmpeg_cmd(
             f"w=min(iw*{scale_pct}\\,ih*{max_h_pct}*mdar):h=ow/mdar[wm][basev]"
         )
         wm_label = "[wm]"
+        if hdr_output:
+            pq = _pq_from_sdr()
+            fc_parts.append(f"[wm]format=rgba,lutrgb=r={pq}:g={pq}:b={pq}[wmh]")
+            wm_label = "[wmh]"
         if opacity < 1.0:
             # format=rgba guarantees an alpha channel exists (opaque sources
             # have none), then colorchannelmixer multiplies whatever alpha is
             # already there by `opacity` — a PNG with its own partial
             # transparency still gets proportionally MORE transparent rather
             # than having its alpha overwritten outright.
-            fc_parts.append(f"[wm]format=rgba,colorchannelmixer=aa={opacity}[wmt]")
+            fc_parts.append(f"{wm_label}format=rgba,colorchannelmixer=aa={opacity}[wmt]")
             wm_label = "[wmt]"
-        fc_parts.append(f"[basev]{wm_label}overlay={position_expr}{enable_clause}[vout]")
+        overlay_format = ":format=yuv420p10" if hdr_output else ""   # default is 8-bit
+        fc_parts.append(f"[basev]{wm_label}overlay={position_expr}{enable_clause}{overlay_format}[vout]")
         final_label = "[vout]"
         if post_parts:
             fc_parts.append(f"[vout]{','.join(post_parts)}[vfinal]")
@@ -568,33 +676,41 @@ def _build_ffmpeg_cmd(
         cmd += ["-shortest"]
 
     # ── Video codec ──────────────────────────────────────────────────────────
-    if hwaccel == "vaapi":
-        cmd += ["-c:v", "h264_vaapi", "-b:v", _HWACCEL_BITRATE]
-    elif hwaccel == "qsv":
-        cmd += ["-c:v", "h264_qsv", "-preset", preset, "-b:v", _HWACCEL_BITRATE]
-    elif hwaccel == "nvenc":
-        nvenc_preset = _NVENC_PRESET_MAP.get(preset, "p3")
-        cmd += ["-c:v", "h264_nvenc", "-preset", nvenc_preset, "-b:v", _HWACCEL_BITRATE]
-    else:
+    codec = "hevc" if hdr_output else "h264"
+    kbps = _video_bitrate(_canvas(max_height)[1], hdr_output)
+    if hwaccel == "none" and hdr_output:
+        cmd += [
+            "-c:v", "libx265",
+            "-preset", preset,
+            "-tune", "zerolatency",
+            "-crf", "22",
+            "-forced-idr", "1",         # make the 2s keyframes real entry points
+            # Repeat headers so a viewer can join at any keyframe.
+            "-x265-params", "repeat-headers=1:log-level=error",
+        ]
+    elif hwaccel == "none":
         cmd += [
             "-c:v", "libx264",
             "-preset", preset,          # fast encode, lower CPU than slow/medium
             "-tune", "zerolatency",     # minimize encoder buffering for live use
             "-crf", "20",               # visually lossless at typical bitrates
         ]
+    else:
+        cmd += ["-c:v", f"{codec}_{hwaccel}", "-b:v", f"{kbps}k"]
+        if hwaccel == "qsv":
+            cmd += ["-preset", preset]
+        elif hwaccel == "nvenc":
+            cmd += ["-preset", _NVENC_PRESET_MAP.get(preset, "p3")]
+        if hdr_output:
+            cmd += ["-profile:v", "main10"]
     # A keyframe every 2s: a viewer joining an already-running stream can only
     # start decoding at one, so this bounds how long they wait.
     cmd += ["-force_key_frames", "expr:gte(t,n_forced*2)"]
-    cmd += ["-maxrate", "8000k", "-bufsize", "4000k"]
+    cmd += ["-maxrate", f"{kbps}k", "-bufsize", f"{kbps // 2}k"]
 
-    # ── Audio — AAC stereo ────────────────────────────────────────────────
-    cmd += [
-        "-c:a", "aac",
-        "-b:a", "192k",
-        "-ac", "2",                    # downmix to stereo
-    ]
-    if normalize_output:
-        cmd += ["-ar", "48000"]
+    # ── Audio ────────────────────────────────────────────────────────────────
+    channels, audio_bitrate = _OUTPUT_AUDIO[output_audio]
+    cmd += ["-c:a", "aac", "-b:a", audio_bitrate, "-ac", str(channels), "-ar", "48000"]
     if output_ts_offset > 0:
         cmd += ["-output_ts_offset", f"{output_ts_offset:.3f}"]
     cmd += [
@@ -706,6 +822,7 @@ _SUBSCRIBER_QUEUE_CHUNKS = 400          # ~25 MB per viewer before it's dropped 
 _PREROLL_SECONDS = 3.0                  # start the next ffmpeg this long before the current one ends
 _PREPARE_SECONDS = 12.0                 # look up/probe the next entry this long before it ends
 _HUB_IDLE_GRACE = 15.0                  # keep the pipeline alive this long after the last viewer leaves
+_MAX_FAILED_ENTRIES = 5                 # stop the channel after this many entries in a row play nothing
 _IDLE = object()
 
 _hubs: dict = {}
@@ -755,7 +872,7 @@ class _TranscodeSettings:
         "bug_image_path", "bug_position", "bug_interval_seconds",
         "bug_duration_seconds", "bug_scale_percent",
         "bug_max_height_percent", "bug_opacity_percent",
-        "normalize_output", "output_fps",
+        "output_fps", "output_audio", "output_aspect", "hdr_output", "allow_cpu_hdr",
     )
 
     def __init__(self, channel: Channel):
@@ -772,8 +889,14 @@ class _TranscodeSettings:
         self.bug_scale_percent = channel.bug_scale_percent or 12
         self.bug_max_height_percent = channel.bug_max_height_percent or 30
         self.bug_opacity_percent = channel.bug_opacity_percent or 100
-        self.normalize_output = bool(channel.normalize_output)
         self.output_fps = channel.output_fps or _DEFAULT_OUTPUT_FPS
+        self.output_audio = channel.output_audio or "stereo"
+        self.output_aspect = channel.output_aspect or "16:9"
+        self.allow_cpu_hdr = bool(channel.allow_cpu_hdr)
+        # The API refuses this combination; ignore HDR here if that's bypassed.
+        self.hdr_output = channel.output_range == "hdr" and (
+            self.hwaccel != "none" or self.allow_cpu_hdr
+        )
 
 
 class _Segment:
@@ -789,7 +912,7 @@ class _Segment:
          Hardware DECODE is deliberately never attempted: a GPU driver can
          "successfully" decode a file into corrupted frames — no error, clean
          exit code — and nothing here could detect that.
-      2. full software (libx264)
+      2. full software — on an HDR channel only if allow_cpu_hdr is set
     """
 
     def __init__(self, entry, offset_seconds, settings, channel_id, source,
@@ -807,6 +930,7 @@ class _Segment:
         self.proc_started = time.monotonic()
         self.wall_elapsed = 0.0
         self.clean = False
+        self.has_output = False
         self.task = asyncio.create_task(self._run())
 
     def remaining(self) -> Optional[float]:
@@ -848,7 +972,12 @@ class _Segment:
     async def _run_stages(self) -> None:
         s = self.settings
         hwaccel = s.hwaccel
-        stages = [("none", True)] if hwaccel == "none" else [(hwaccel, False), ("none", True)]
+        if hwaccel == "none":
+            stages = [("none", True)]
+        elif s.hdr_output and not s.allow_cpu_hdr:
+            stages = [(hwaccel, False)]
+        else:
+            stages = [(hwaccel, False), ("none", True)]
 
         for stage_index, (stage_hwaccel, hw_decode) in enumerate(stages):
             is_last_stage = stage_index == len(stages) - 1
@@ -868,8 +997,10 @@ class _Segment:
                 bug_max_height_percent=s.bug_max_height_percent,
                 bug_opacity_percent=s.bug_opacity_percent,
                 video_info=self.video_info,
-                normalize_output=s.normalize_output,
                 output_fps=s.output_fps,
+                output_audio=s.output_audio,
+                hdr_output=s.hdr_output,
+                output_aspect=s.output_aspect,
             )
             logger.debug(
                 f"_Segment: starting ffmpeg for '{self.entry.title}' (id={self.entry.id}), "
@@ -918,6 +1049,7 @@ class _Segment:
                     pass
 
             self.wall_elapsed = time.monotonic() - self.proc_started
+            self.has_output = self.has_output or sent > 0
             returncode = process.returncode
 
             # A clean finish needs BOTH output AND a zero exit code: a process
@@ -1141,6 +1273,7 @@ class _ChannelHub:
         previous_entry = None
         ts_offset = 0.0
         gap_logged = False
+        failed_in_a_row = 0
         logger.info(f"ChannelHub {self.channel_id}: pipeline started")
         try:
             while True:
@@ -1201,6 +1334,15 @@ class _ChannelHub:
                 await asyncio.wait({cur.task}, timeout=5.0)
                 previous_entry = cur.entry
                 ts_offset = cur.end_offset()
+                failed_in_a_row = 0 if cur.has_output else failed_in_a_row + 1
+                if failed_in_a_row >= _MAX_FAILED_ENTRIES:
+                    # Something is wrong with more than one file (e.g. the GPU).
+                    # Carrying on would race through the whole schedule.
+                    logger.error(
+                        f"ChannelHub {self.channel_id}: {failed_in_a_row} entries in a row "
+                        f"produced no video, stopping the channel"
+                    )
+                    return
                 cur = None
                 if next_task is not None:
                     try:
@@ -1255,6 +1397,11 @@ async def _subscriber_stream(hub: _ChannelHub, sub: _Subscriber):
             yield chunk
     finally:
         hub.unsubscribe(sub)
+
+
+def active_viewers() -> int:
+    """How many viewers are watching right now, across all channels."""
+    return sum(len(h.subscribers) for h in _hubs.values() if h.alive)
 
 
 async def shutdown_streams() -> None:

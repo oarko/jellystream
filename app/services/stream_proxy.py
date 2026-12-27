@@ -152,6 +152,17 @@ def _canvas(max_height: Optional[int], aspect: str = "16:9") -> tuple:
     return round(height * _OUTPUT_ASPECTS.get(aspect, 16 / 9) / 2) * 2, height
 
 
+def _fit(width: int, height: int) -> str:
+    """
+    Scale options for the largest size that fits. dar accounts for non-square
+    pixels, so anamorphic sources keep the shape they are meant to have.
+    """
+    return (
+        f"w=trunc(min({width}\\,{height}*dar)/2)*2"
+        f":h=trunc(min({height}\\,{width}/dar)/2)*2"
+    )
+
+
 def _needs_gpu_convert(video_info: Optional[dict], hwaccel: str, hdr_output: bool) -> bool:
     """
     True if this entry goes through libplacebo (Vulkan): HDR sources on an SDR
@@ -170,12 +181,7 @@ def _output_filters(
     constant frame rate, and either 8-bit bt709 (SDR) or 10-bit bt2020 PQ (HDR10).
     """
     width, height = _canvas(max_height, aspect)
-    # dar accounts for non-square pixels, so anamorphic sources keep the
-    # shape they are meant to be displayed in.
-    size = (
-        f"w=trunc(min({width}\\,{height}*dar)/2)*2"
-        f":h=trunc(min({height}\\,{width}/dar)/2)*2"
-    )
+    size = _fit(width, height)
     if hdr_output:
         pix_fmt = "yuv420p10le"
         color = ("bt2020nc", "bt2020", "smpte2084")
@@ -389,6 +395,49 @@ async def _detect_preferred_audio_index(source: str) -> Optional[int]:
     return None
 
 
+# What GPU video decoders can generally handle. Anything else goes straight to
+# the CPU rather than through a failed attempt first.
+_GPU_DECODE_CODECS = {"h264", "hevc", "mpeg2video", "vc1", "vp8", "vp9", "av1"}
+_GPU_DECODE_FORMATS = {"yuv420p": "nv12", "yuvj420p": "nv12", "yuv420p10le": "p010le"}
+
+
+def _can_gpu_decode(video_info: Optional[dict]) -> bool:
+    info = video_info or {}
+    return info.get("codec_name") in _GPU_DECODE_CODECS and info.get("pix_fmt") in _GPU_DECODE_FORMATS
+
+
+def _is_4k(video_info: Optional[dict]) -> bool:
+    """4K or larger. Checks the width too: widescreen 4K movies are only ~1600 lines high."""
+    info = video_info or {}
+    return (info.get("width") or 0) > 2560 or (info.get("height") or 0) > 1440
+
+
+def decode_args(decode_hwaccel: str, decode_device: Optional[str]) -> list:
+    """ffmpeg input options for decoding on a GPU; empty for the CPU."""
+    if decode_hwaccel == "vaapi":
+        return ["-init_hw_device", f"vaapi=dec:{decode_device or _DEFAULT_VAAPI_DEVICE}",
+                "-hwaccel", "vaapi", "-hwaccel_device", "dec"]
+    if decode_hwaccel == "nvdec":
+        return ["-init_hw_device", f"cuda=dec:{decode_device or '0'}",
+                "-hwaccel", "cuda", "-hwaccel_device", "dec"]
+    return []
+
+
+def _download_filters(decode_hwaccel: str, video_info: dict, max_height: Optional[int], aspect: str) -> list:
+    """
+    Filters bringing GPU-decoded frames into system memory. That copy is the
+    slow part, so larger pictures are first shrunk to the channel's size on the
+    GPU that decoded them. (Leaving the copy to ffmpeg's own -hwaccel handling
+    measured around three times slower than the hwdownload filter.)
+    """
+    filters = []
+    width, height = _canvas(max_height, aspect)
+    if (video_info.get("height") or 0) > height:
+        scaler = {"vaapi": "scale_vaapi", "nvdec": "scale_cuda"}[decode_hwaccel]
+        filters.append(f"{scaler}={_fit(width, height)}")
+    return filters + ["hwdownload", f"format={_GPU_DECODE_FORMATS[video_info['pix_fmt']]}"]
+
+
 def _build_ffmpeg_cmd(
     source: str,
     offset_seconds: int,
@@ -397,7 +446,8 @@ def _build_ffmpeg_cmd(
     preset: str = "veryfast",
     hwaccel: str = "none",
     hwaccel_device: Optional[str] = None,
-    hw_decode: bool = True,
+    decode_hwaccel: str = "none",
+    decode_device: Optional[str] = None,
     output_ts_offset: float = 0.0,
     bug_image_path: Optional[str] = None,
     bug_position: str = "bottom-right",
@@ -449,17 +499,11 @@ def _build_ffmpeg_cmd(
         Falls back to "none" if given an unrecognized value.
     hwaccel_device: optional explicit device (e.g. "/dev/dri/renderD128" for
         vaapi) for machines with more than one GPU. Blank = auto-detect.
-    hw_decode: when hwaccel is set, whether to also try decoding on the GPU
-        (True, default) or always decode in software and only hand frames to
-        the GPU for encoding (False). Hardware decode is the harder of the
-        two to support — many GPUs' fixed-function decoders don't implement
-        older/unusual codecs at all (e.g. legacy MPEG-4 Part 2), and there's
-        nothing ffmpeg can do about that; it's a real hardware gap, not a
-        flag we can work around. Hardware ENCODE has no such dependency on
-        the source codec — it just needs raw decoded frames, which software
-        decode always produces regardless of the source format. _Segment
-        always uses hw_decode=False for this reason (a GPU can also decode a
-        file into silently corrupted frames, which can't be detected).
+    decode_hwaccel: "none" (decode on the CPU, default) | "vaapi" | "nvdec".
+        Independent of hwaccel: decoded frames always come back to system
+        memory, so one GPU can decode while another encodes. Formats GPUs
+        don't handle are decoded on the CPU.
+    decode_device: which GPU decodes (same format as hwaccel_device).
     bug_image_path: optional path to a still image (e.g. a channel logo)
         composited onto the video as a corner "bug". None, or a path that
         doesn't exist on disk, leaves the command byte-for-byte identical to
@@ -522,9 +566,8 @@ def _build_ffmpeg_cmd(
     gpu_convert = _needs_gpu_convert(video_info, hwaccel, hdr_output)
     cmd = ["ffmpeg"]
 
-    # ── Hardware device init (must precede -i). Needed whenever hwaccel is
-    # set at all, even with hw_decode=False — the encoder still needs a
-    # device context to allocate hardware surfaces on.
+    # ── Hardware device init (must precede -i). The encoder needs a device
+    # context to allocate hardware surfaces on.
     if gpu_convert:
         # libplacebo runs on Vulkan. Deriving that device from the encoder's
         # guarantees both use the same GPU, and fails cleanly (→ next fallback
@@ -539,7 +582,10 @@ def _build_ffmpeg_cmd(
             cmd += ["-init_hw_device", "vulkan=vk@va"]
         cmd += ["-filter_hw_device", "vk"]
     elif hwaccel == "vaapi":
-        cmd += ["-vaapi_device", hwaccel_device or _DEFAULT_VAAPI_DEVICE]
+        # -filter_hw_device pins the upload (and so the encoder) to this GPU;
+        # without it ffmpeg uses the last device opened, i.e. the decoding one.
+        cmd += ["-init_hw_device", f"vaapi=va:{hwaccel_device or _DEFAULT_VAAPI_DEVICE}",
+                "-filter_hw_device", "va"]
     elif hwaccel == "qsv":
         cmd += ["-init_hw_device", f"qsv=hw:{hwaccel_device or 'auto'}", "-filter_hw_device", "hw"]
     elif hwaccel == "nvenc":
@@ -554,13 +600,11 @@ def _build_ffmpeg_cmd(
         "-fflags", "nobuffer",         # pass frames through without extra buffering
     ]
 
-    if hw_decode and hwaccel == "vaapi":
-        cmd += ["-hwaccel", "vaapi", "-hwaccel_output_format", "vaapi"]
-    elif hw_decode and hwaccel == "qsv":
-        cmd += ["-hwaccel", "qsv", "-hwaccel_output_format", "qsv"]
-    elif hw_decode and hwaccel == "nvenc":
-        cmd += ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]
-
+    if decode_hwaccel != "none" and not _can_gpu_decode(video_info):
+        decode_hwaccel = "none"
+    if decode_hwaccel != "none":
+        cmd += [*decode_args(decode_hwaccel, decode_device),
+                "-hwaccel_output_format", {"nvdec": "cuda"}.get(decode_hwaccel, decode_hwaccel)]
     cmd += ["-i", source]
 
     bug_active = bool(bug_image_path and os.path.isfile(bug_image_path))
@@ -574,13 +618,9 @@ def _build_ffmpeg_cmd(
         # timeline, just a single looping source frame.
         cmd += ["-loop", "1", "-i", bug_image_path]
 
-    # ── Video filter — get frames onto the GPU for encoding (when hwaccel is
-    # set) and/or scale, in whichever combination the decode path requires,
-    # plus (when active) compositing the bug image on top. pre_parts runs
-    # before the bug is composited (e.g. resolution scaling); post_parts runs
-    # after (getting hw-path frames back onto the GPU for encoding) — the bug
-    # itself always lands on ordinary system-memory frames, between the two,
-    # since overlay doesn't operate on GPU surfaces directly.
+    # ── Video filter. pre_parts brings frames into system memory if a GPU
+    # decoded them and converts them to the channel's format, then the bug image (if active) is
+    # composited, then post_parts uploads them for a hardware encoder.
     if not gpu_convert:
         upload = {"vaapi": ["hwupload"], "qsv": ["hwupload"], "nvenc": ["hwupload_cuda"]}.get(hwaccel)
     elif hwaccel == "vaapi":
@@ -593,22 +633,10 @@ def _build_ffmpeg_cmd(
     sw_filters = _output_filters(
         video_info, max_height, output_fps, hdr_output, gpu_convert, output_aspect
     )
-    pre_parts: list = []
-    post_parts: list = []
-
-    if hwaccel == "none":
-        pre_parts = list(sw_filters)
-    elif hw_decode:
-        # Frames are GPU-resident from decode; the filters above need them in
-        # system memory.
-        pre_parts = ["hwdownload", "format=nv12", *sw_filters]
-        post_parts = [hw_format, *upload]
-    else:
-        # Software decode (hw_decode=False): frames start in system memory, so
-        # filter, then upload once for the encoder — the bug, if active,
-        # composites directly onto these same frames.
-        pre_parts = list(sw_filters)
-        post_parts = [hw_format, *upload]
+    pre_parts = list(sw_filters)
+    if decode_hwaccel != "none":
+        pre_parts = _download_filters(decode_hwaccel, video_info, max_height, output_aspect) + pre_parts
+    post_parts = [] if hwaccel == "none" else [hw_format, *upload]
 
     if not bug_active:
         vf_parts = pre_parts + post_parts
@@ -703,6 +731,10 @@ def _build_ffmpeg_cmd(
             cmd += ["-preset", _NVENC_PRESET_MAP.get(preset, "p3")]
         if hdr_output:
             cmd += ["-profile:v", "main10"]
+    # The filters always produce the same size, so ffmpeg's own scaler isn't
+    # needed. It can't handle GPU frames, so with it any file whose format
+    # changes part-way stops a hardware encode.
+    cmd += ["-noautoscale"]
     # A keyframe every 2s: a viewer joining an already-running stream can only
     # start decoding at one, so this bounds how long they wait.
     cmd += ["-force_key_frames", "expr:gte(t,n_forced*2)"]
@@ -768,7 +800,7 @@ async def _probe_media(source: str) -> tuple:
     ffprobe run.
 
     Returns (duration_seconds or None, video_info or None). video_info is
-    ffprobe's own stream dict: pix_fmt, height, color_space, color_transfer,
+    ffprobe's own stream dict: codec_name, pix_fmt, width, height, color_space, color_transfer,
     color_primaries — any of which may be missing.
     """
     try:
@@ -777,7 +809,7 @@ async def _probe_media(source: str) -> tuple:
             "-print_format", "json",
             "-select_streams", "v:0",
             "-show_entries",
-            "format=duration:stream=pix_fmt,height,color_space,color_transfer,color_primaries",
+            "format=duration:stream=codec_name,pix_fmt,width,height,color_space,color_transfer,color_primaries",
             source,
             stdout=PIPE, stderr=PIPE,
         )
@@ -869,6 +901,7 @@ class _TranscodeSettings:
 
     __slots__ = (
         "max_height", "preset", "hwaccel", "hwaccel_device",
+        "decode_hwaccel", "decode_device", "decode_4k_only",
         "bug_image_path", "bug_position", "bug_interval_seconds",
         "bug_duration_seconds", "bug_scale_percent",
         "bug_max_height_percent", "bug_opacity_percent",
@@ -880,6 +913,9 @@ class _TranscodeSettings:
         self.preset = channel.transcode_preset or "veryfast"
         self.hwaccel = channel.hwaccel or "none"
         self.hwaccel_device = channel.hwaccel_device
+        self.decode_hwaccel = channel.decode_hwaccel or "none"
+        self.decode_device = channel.decode_device
+        self.decode_4k_only = channel.decode_4k_only is not False
         # A bad/missing file on disk is handled by _build_ffmpeg_cmd itself
         # (falls back to no overlay), so only bug_enabled is gated here.
         self.bug_image_path = channel.bug_image_path if channel.bug_enabled else None
@@ -906,13 +942,14 @@ class _Segment:
     is also the backpressure: ffmpeg blocks (via its pipe) instead of racing
     ahead if nothing is consuming.
 
-    Tries, in order — the second only if the first produced no output or
+    Tries, in order — each only if the one before produced no output or
     exited abnormally:
-      1. software decode + hardware encode (skipped when hwaccel is "none")
-         Hardware DECODE is deliberately never attempted: a GPU driver can
-         "successfully" decode a file into corrupted frames — no error, clean
-         exit code — and nothing here could detect that.
-      2. full software — on an HDR channel only if allow_cpu_hdr is set
+      1. GPU decode, when the channel asks for it. Opt-in, because a GPU driver
+         can "successfully" decode a file into corrupted frames — no error,
+         clean exit code — which nothing here could detect. The performance
+         test compares the two decoders for that reason.
+      2. software decode + hardware encode (skipped when hwaccel is "none")
+      3. full software — on an HDR channel only if allow_cpu_hdr is set
     """
 
     def __init__(self, entry, offset_seconds, settings, channel_id, source,
@@ -973,13 +1010,15 @@ class _Segment:
         s = self.settings
         hwaccel = s.hwaccel
         if hwaccel == "none":
-            stages = [("none", True)]
+            stages = [("none", "none")]
         elif s.hdr_output and not s.allow_cpu_hdr:
-            stages = [(hwaccel, False)]
+            stages = [(hwaccel, "none")]
         else:
-            stages = [(hwaccel, False), ("none", True)]
+            stages = [(hwaccel, "none"), ("none", "none")]
+        if s.decode_hwaccel != "none" and (_is_4k(self.video_info) or not s.decode_4k_only):
+            stages.insert(0, (hwaccel, s.decode_hwaccel))
 
-        for stage_index, (stage_hwaccel, hw_decode) in enumerate(stages):
+        for stage_index, (stage_hwaccel, stage_decode) in enumerate(stages):
             is_last_stage = stage_index == len(stages) - 1
             cmd = _build_ffmpeg_cmd(
                 self.source, self.offset_seconds, self.audio_idx,
@@ -987,7 +1026,8 @@ class _Segment:
                 preset=s.preset,
                 hwaccel=stage_hwaccel,
                 hwaccel_device=s.hwaccel_device,
-                hw_decode=hw_decode,
+                decode_hwaccel=stage_decode,
+                decode_device=s.decode_device,
                 output_ts_offset=self.ts_offset,
                 bug_image_path=s.bug_image_path,
                 bug_position=s.bug_position,
@@ -1004,7 +1044,7 @@ class _Segment:
             )
             logger.debug(
                 f"_Segment: starting ffmpeg for '{self.entry.title}' (id={self.entry.id}), "
-                f"offset={self.offset_seconds}s, hwaccel={stage_hwaccel}, hw_decode={hw_decode}, "
+                f"offset={self.offset_seconds}s, hwaccel={stage_hwaccel}, decode={stage_decode}, "
                 f"ts_offset={self.ts_offset:.1f}s, "
                 f"audio_stream={self.audio_idx if self.audio_idx is not None else 'default'}"
             )
@@ -1059,14 +1099,14 @@ class _Segment:
                 self.clean = True
                 logger.info(
                     f"_Segment: channel={self.channel_id} '{self.entry.title}' finished "
-                    f"(hwaccel={stage_hwaccel}, hw_decode={hw_decode}, bytes={sent})"
+                    f"(hwaccel={stage_hwaccel}, decode={stage_decode}, bytes={sent})"
                 )
                 return
 
             if is_last_stage:
                 logger.error(
                     f"_Segment: channel={self.channel_id} '{self.entry.title}' gave up after "
-                    f"exhausting all fallback tiers (hwaccel={stage_hwaccel}, hw_decode={hw_decode}, "
+                    f"exhausting all fallback tiers (hwaccel={stage_hwaccel}, decode={stage_decode}, "
                     f"returncode={returncode}, bytes={sent}) — moving on to the next scheduled "
                     f"entry. ffmpeg stderr tail: {bytes(stderr_tail)[-2000:]!r}"
                 )
@@ -1077,7 +1117,7 @@ class _Segment:
                 # after it on the timeline rather than restart underneath it.
                 self.ts_offset += self.wall_elapsed + 0.5
             logger.error(
-                f"_Segment: hwaccel={stage_hwaccel} hw_decode={hw_decode} "
+                f"_Segment: hwaccel={stage_hwaccel} decode={stage_decode} "
                 f"{'produced no output' if sent == 0 else f'exited abnormally (returncode={returncode}) after {sent} bytes'} "
                 f"for '{self.entry.title}' (channel={self.channel_id}), trying next fallback "
                 f"stage. ffmpeg stderr tail: {bytes(stderr_tail)[-2000:]!r}"

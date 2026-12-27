@@ -13,17 +13,15 @@ whether something newer exists upstream, plus persist which branch
 import asyncio
 import re
 from pathlib import Path
-from typing import List, Optional
+from typing import Optional
 
 import aiohttp
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 
-from app.api.channels import _validate_transcode_settings
 from app.core.config import settings
 from app.core.logging_config import get_logger
 from app.services import benchmark
-from app.services.stream_proxy import active_viewers
 
 logger = get_logger(__name__)
 router = APIRouter()
@@ -210,17 +208,6 @@ def _update_env_file(key: str, value: str) -> None:
 
 # ── Hardware detection and performance test ──────────────────────────────────
 
-class BenchmarkRequest(BaseModel):
-    encoders: List[str]                 # ids from GET /hardware
-    max_height: int = Field(1080, ge=240, le=2160)
-    output_aspect: str = "16:9"
-    output_fps: str = "24000/1001"
-    output_audio: str = "stereo"
-    output_range: str = "sdr"
-    preset: str = "veryfast"
-    force: bool = False                 # run even though someone is watching
-
-
 @router.get("/hardware")
 async def get_hardware():
     """CPU, GPUs and ffmpeg abilities, with a plain explanation of any GPU that can't be used."""
@@ -234,26 +221,15 @@ async def get_benchmark():
 
 
 @router.post("/benchmark", status_code=202)
-async def start_benchmark(req: BenchmarkRequest):
-    """Test how many channels each chosen encoder can stream with these settings."""
-    # hwaccel is implied by the encoders, so the "HDR needs a GPU" rule doesn't apply here.
-    _validate_transcode_settings(
-        req.preset, None, req.output_fps, req.output_audio, req.output_range, req.output_aspect,
-    )
-    viewers = active_viewers()
-    if viewers and not req.force:
-        raise HTTPException(
-            status_code=409,
-            detail=f"{viewers} viewer(s) are watching. The test uses the whole machine, so their "
-                   f"playback may stutter and the results will be too low.",
-        )
-    opts = req.model_dump(exclude={"encoders", "force"})
+async def start_benchmark():
+    """
+    Test every working combination of encoder, decoder and preset. Takes a
+    while, and pauses by itself whenever someone is watching a channel.
+    """
     try:
-        await benchmark.start_benchmark(req.encoders, opts)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
+        benchmark.start_benchmark()
     except RuntimeError as exc:
-        raise HTTPException(status_code=423, detail=str(exc))
+        raise HTTPException(status_code=409, detail=str(exc))
     return {"message": "Performance test started"}
 
 

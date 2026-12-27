@@ -31,6 +31,8 @@ VALID_OUTPUT_FPS = {"24000/1001", "25", "30000/1001", "60000/1001"}
 # Kept in sync with app/services/stream_proxy.py _OUTPUT_AUDIO.
 VALID_OUTPUT_AUDIO = {"stereo", "5.1"}
 VALID_OUTPUT_RANGES = {"sdr", "hdr"}
+# Kept in sync with app/services/stream_proxy.py decode_args().
+VALID_DECODE_HWACCEL = {"none", "vaapi", "nvdec"}
 # Kept in sync with app/services/stream_proxy.py _OUTPUT_ASPECTS.
 VALID_OUTPUT_ASPECTS = {"16:9", "4:3"}
 _DEFAULT_HEIGHT = 1080
@@ -52,11 +54,17 @@ def _validate_transcode_settings(
     preset: str = None, hwaccel: str = None, output_fps: str = None,
     output_audio: str = None, output_range: str = None,
     output_aspect: str = None, allow_cpu_hdr: bool = False,
+    decode_hwaccel: str = None,
 ) -> None:
     """
     hwaccel, output_range and allow_cpu_hdr are checked together: pass the
     channel's resulting values.
     """
+    if decode_hwaccel is not None and decode_hwaccel not in VALID_DECODE_HWACCEL:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid decode_hwaccel '{decode_hwaccel}'. Must be one of: {sorted(VALID_DECODE_HWACCEL)}",
+        )
     if output_aspect is not None and output_aspect not in VALID_OUTPUT_ASPECTS:
         raise HTTPException(
             status_code=400,
@@ -139,6 +147,9 @@ def _channel_to_dict(channel: Channel) -> dict:
         "output_aspect": channel.output_aspect,
         "hdr_only": channel.hdr_only,
         "allow_cpu_hdr": channel.allow_cpu_hdr,
+        "decode_hwaccel": channel.decode_hwaccel,
+        "decode_device": channel.decode_device,
+        "decode_4k_only": channel.decode_4k_only,
         "hwaccel": channel.hwaccel,
         "hwaccel_device": channel.hwaccel_device,
         "bug_image_path": channel.bug_image_path,
@@ -256,6 +267,7 @@ async def create_channel(data: CreateChannelRequest, db: AsyncSession = Depends(
     _validate_transcode_settings(
         data.transcode_preset, data.hwaccel, data.output_fps,
         data.output_audio, data.output_range, data.output_aspect, data.allow_cpu_hdr,
+        data.decode_hwaccel,
     )
     _validate_episode_order(data.episode_order)
     _validate_bug_settings(
@@ -279,6 +291,9 @@ async def create_channel(data: CreateChannelRequest, db: AsyncSession = Depends(
         output_range=data.output_range,
         hdr_only=data.hdr_only,
         allow_cpu_hdr=data.allow_cpu_hdr,
+        decode_hwaccel=data.decode_hwaccel,
+        decode_device=data.decode_device or None,
+        decode_4k_only=data.decode_4k_only,
         output_aspect=data.output_aspect,
         hwaccel=data.hwaccel,
         hwaccel_device=(data.hwaccel_device or None),
@@ -381,6 +396,7 @@ async def update_channel(
         data.output_range if data.output_range is not None else channel.output_range,
         data.output_aspect,
         data.allow_cpu_hdr if data.allow_cpu_hdr is not None else channel.allow_cpu_hdr,
+        data.decode_hwaccel,
     )
     _validate_episode_order(data.episode_order)
     _validate_bug_settings(
@@ -420,6 +436,12 @@ async def update_channel(
         channel.hdr_only = data.hdr_only
     if data.allow_cpu_hdr is not None:
         channel.allow_cpu_hdr = data.allow_cpu_hdr
+    if data.decode_hwaccel is not None:
+        # Always arrive together: a device only makes sense for its decoder.
+        channel.decode_hwaccel = data.decode_hwaccel
+        channel.decode_device = data.decode_device or None
+    if data.decode_4k_only is not None:
+        channel.decode_4k_only = data.decode_4k_only
     if data.output_aspect is not None:
         channel.output_aspect = data.output_aspect
     if data.hwaccel is not None:

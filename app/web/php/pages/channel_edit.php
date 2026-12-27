@@ -352,6 +352,10 @@ $public_url_is_local = in_array(
         $tc_preset     = $channel['transcode_preset'] ?? 'veryfast';
         $tc_hwaccel    = $channel['hwaccel'] ?? 'none';
         $tc_hw_device  = $channel['hwaccel_device'] ?? '';
+        $tc_decoder    = $channel['decode_hwaccel'] ?? 'none';
+        if ($tc_decoder !== 'none') {
+            $tc_decoder .= ':' . ($channel['decode_device'] ?? '');
+        }
         $tc_audio      = $channel['output_audio'] ?? 'stereo';
         $tc_range      = $channel['output_range'] ?? 'sdr';
         $tc_hdr_only   = !empty($channel['hdr_only']);
@@ -475,10 +479,30 @@ $public_url_is_local = in_array(
             </div>
         </div>
         <div class="form-group" id="ch-tc-device-group" <?php echo ($tc_hwaccel === 'none') ? 'hidden' : ''; ?>>
-            <label>Hardware Device (optional)</label>
-            <input type="text" id="ch-tc-hw-device" value="<?php echo htmlspecialchars($tc_hw_device); ?>"
-                   placeholder="/dev/dri/renderD128">
-            <div class="hint">Leave blank to auto-detect. Set this if the machine has more than one GPU.</div>
+            <label>Encode On</label>
+            <select id="ch-tc-hw-device" data-saved="<?php echo htmlspecialchars($tc_hw_device); ?>"></select>
+            <div class="hint">The GPU that encodes this channel and converts HDR.</div>
+        </div>
+        <div class="form-group">
+            <label>Decode Video On</label>
+            <select id="ch-tc-decoder" onchange="onDecoderChange()" data-saved="<?php echo htmlspecialchars($tc_decoder); ?>"></select>
+            <div class="hint">
+                What reads the source files. It can be a different GPU from the one that encodes. Some GPUs damage the picture without reporting an error, so
+                check yours in the <a href="performance.php" style="color:#00A4DC;">performance test</a> first.
+                Formats the GPU doesn't support are decoded on the CPU.
+            </div>
+        </div>
+        <div class="form-group" id="ch-tc-decode-4k-group" hidden>
+            <div class="toggle-row">
+                <label class="switch">
+                    <input type="checkbox" id="ch-tc-decode-4k" <?php echo ($channel['decode_4k_only'] ?? true) ? 'checked' : ''; ?>>
+                    <span class="slider"></span>
+                </label>
+                <label for="ch-tc-decode-4k">Only for 4K and larger files</label>
+            </div>
+            <div class="hint">
+                Smaller files are often faster on the CPU. The performance test shows which is better here.
+            </div>
         </div>
 
         <!-- On-Screen Graphic ("bug") -->
@@ -859,7 +883,46 @@ function getOrderedSeries() {
 }
 
 // ── Transcode settings ──────────────────────────────────────────────────────────
+let hardware = { encoders: [], decoders: [] };
+
+async function loadHardware() {
+    fillDeviceLists();      // saved values, in case the lookup fails
+    try {
+        const resp = await fetch(`${API_BASE}/system/hardware`);
+        if (resp.ok) hardware = await resp.json();
+    } catch (e) { /* keep the saved values */ }
+    fillDeviceLists();
+}
+
+// Fill a select, keeping its saved choice even if that hardware isn't there now.
+function fillSelect(el, options) {
+    const saved = el.options.length ? el.value : el.dataset.saved;
+    if (!options.some(o => o.value === saved)) options.push({ value: saved, label: saved + (hardware.encoders.length ? ' (not found)' : '') });
+    el.replaceChildren(...options.map(o => new Option(o.label, o.value, false, o.value === saved)));
+}
+
+function fillDeviceLists() {
+    const card = d => ({ value: d.device, label: `${d.label.split(' — ')[0]} (${d.device})${d.problem ? ' — not usable, see performance test' : ''}` });
+    const type = document.getElementById('ch-tc-hwaccel').value;
+    const enc  = document.getElementById('ch-tc-hw-device');
+    const cards = hardware.encoders.filter(e => e.device && e.hwaccel === type).map(card);
+    // A card belongs to one acceleration type: forget it when the type changes.
+    if (enc.options.length && enc.dataset.type !== type) enc.replaceChildren(new Option('', ''));
+    enc.dataset.type = type;
+    fillSelect(enc, [{ value: '', label: 'Automatic (first GPU)' }, ...cards]);
+    fillSelect(document.getElementById('ch-tc-decoder'), [
+        { value: 'none', label: 'CPU (safest)' },
+        ...hardware.decoders.filter(d => d.device).map(d => ({ ...card(d), value: d.id })),
+    ]);
+    onDecoderChange();
+}
+
+function onDecoderChange() {
+    document.getElementById('ch-tc-decode-4k-group').hidden = document.getElementById('ch-tc-decoder').value === 'none';
+}
+
 function onHwaccelChange() {
+    fillDeviceLists();
     const gpu = document.getElementById('ch-tc-hwaccel').value !== 'none';
     const hdr = document.getElementById('ch-tc-range').value === 'hdr';
     document.getElementById('ch-tc-device-group').hidden = !gpu;
@@ -1310,7 +1373,10 @@ async function saveChannel() {
         output_fps:           document.getElementById('ch-tc-fps').value,
         transcode_preset:     document.getElementById('ch-tc-preset').value,
         hwaccel:              document.getElementById('ch-tc-hwaccel').value,
-        hwaccel_device:       document.getElementById('ch-tc-hw-device').value.trim() || null,
+        hwaccel_device:       document.getElementById('ch-tc-hw-device').value || null,
+        decode_hwaccel:       document.getElementById('ch-tc-decoder').value.split(':')[0],
+        decode_device:        document.getElementById('ch-tc-decoder').value.split(':').slice(1).join(':') || null,
+        decode_4k_only:       document.getElementById('ch-tc-decode-4k').checked,
         bug_enabled:          document.getElementById('ch-bug-enabled').checked,
         bug_position:         document.getElementById('ch-bug-position').value,
         bug_interval_seconds: parseInt(document.getElementById('ch-bug-interval').value, 10) || 0,
@@ -1447,6 +1513,7 @@ filterLibraryPicker();
 
 // Show the picture hint and options matching the saved settings
 onHwaccelChange();
+loadHardware();
 
 // Load the show picker if this channel already plays chosen shows in order
 onEpisodeOrderChange();

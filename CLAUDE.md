@@ -147,6 +147,9 @@ jellystream/
 - hdr_only: Boolean default=False  # hdr channels: schedule only HDR titles
 - hwaccel: String(20) default="none"  # "none" | "vaapi" | "qsv" | "nvenc"
 - hwaccel_device: String(255) nullable  # e.g. "/dev/dri/renderD128"
+- decode_hwaccel: String(20) default="none"  # "none" (CPU) | "vaapi" | "nvdec"
+- decode_device: String(255) nullable  # may be a different GPU from hwaccel_device
+- decode_4k_only: Boolean default=True  # smaller files are decoded on the CPU
 - bug_image_path: String(500) nullable  # uploaded on-screen graphic image
 - bug_enabled: Boolean default=False
 - bug_position: String(20) default="bottom-right"  # top-left|top-right|bottom-left|bottom-right|center
@@ -357,6 +360,9 @@ class CreateChannelRequest(BaseModel):
     transcode_preset: str = "veryfast"
     hwaccel: str = "none"
     hwaccel_device: Optional[str] = None
+    decode_hwaccel: str = "none"        # | "vaapi" | "nvdec"
+    decode_device: Optional[str] = None
+    decode_4k_only: bool = True
     # On-screen graphic ("bug") — the image itself is uploaded separately
     # via POST /api/channels/{id}/bug-image, so there's no path field here.
     bug_enabled: bool = False
@@ -477,9 +483,9 @@ reconnects (e.g. Jellyfin's HEAD/probe/GET) don't restart anything.
 4. **Continuous timeline:** every segment after the first gets `-output_ts_offset` = end of
    the previous one, so MPEG-TS timestamps never step backwards (ffmpeg-based clients,
    incl. Jellyfin Live TV, fail on a reset to ~0 at each item boundary).
-5. Per-segment fallback: (a) software decode + hardware encode (hardware DECODE is never
-   used — a GPU can decode into silently corrupted frames with a clean exit code),
-   then (b) full libx264. A tier counts as failed on zero output OR a non-zero exit code.
+5. Per-segment fallback: (a) GPU decode, only if the channel opts in (a GPU can decode into
+   silently corrupted frames with a clean exit code), (b) software decode + hardware encode,
+   then (c) full software. A tier counts as failed on zero output OR a non-zero exit code.
 6. Viewers get a bounded queue each; one that can't keep up is disconnected (dropping
    chunks would break packet alignment). Keyframes are forced every 2s so a late joiner
    waits ≤2s to start decoding.
@@ -857,9 +863,25 @@ on elements it may have already destroyed).
   service user can't open) and measures how many channels each can stream. Runs the real
   `_build_ffmpeg_cmd()` output without `-re`, first one copy, then several together, since one
   stream rarely fills a machine. Estimate = total speed × 0.8, capped by free memory
-- Refuses to start while someone is watching unless forced. Clips and the last report live in
+- No settings: `_plan()` tests every encoder × preset × decoder for each output and source, and
+  `_TooSlow` skips anything harder than what already failed. The page then picks the setup with the most
+  channels, and the simplest one that's enough for N channels
+- Pauses while someone is watching, and repeats a run that a viewer interrupted. Clips and the last report live in
   `data/benchmark/` (git-ignored, otherwise `update.sh` would see a dirty tree)
 - `output_aspect`: `_canvas()` gives square-pixel 4:3 or 16:9; other shapes get bars, never cropped
+
+### ✅ Phase 3.2 — GPU Decoding, Separate Decode/Encode GPUs (complete)
+- `decode_hwaccel`/`decode_device` are independent of `hwaccel`/`hwaccel_device`: decoded frames always
+  return to system memory. `_download_filters()` shrinks on the decoding GPU first, because the copy is
+  the slow part; ffmpeg's automatic download (no `-hwaccel_output_format`) measured ~3x slower
+- `-filter_hw_device` must name the encoder's device, otherwise ffmpeg uses the last one opened and the
+  encode silently moves to the decoding GPU
+- `-noautoscale`: after a mid-file format change ffmpeg inserts a scaler that can't take GPU frames,
+  which killed every hardware encode of such files
+- GPU decoding usually helps with 4K sources and can be slower for 1080p ones (copying costs more than
+  the decoding saved), hence `decode_4k_only` (`_is_4k()`). The performance test shows both, and compares GPU with CPU frames (PSNR) on the
+  test clips and random scheduled files
+- GPU names come from the driver (via ffmpeg's log), so they also work in containers without `pci.ids`
 
 ### 🚧 Planned (Phase 3+)
 - Channel dashboard with "now playing" and "up next"

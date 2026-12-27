@@ -77,7 +77,7 @@ def test_color_tag_filter(info, expected):
 
 
 def _vf(**kwargs):
-    cmd = _build_ffmpeg_cmd("in.mkv", 0, hw_decode=False, **kwargs)
+    cmd = _build_ffmpeg_cmd("in.mkv", 0, **kwargs)
     return cmd, cmd[cmd.index("-vf") + 1]
 
 
@@ -131,10 +131,59 @@ def test_4_3_canvas(height, size):
 
 @pytest.mark.parametrize("hwaccel,upload", [("vaapi", "hwupload"), ("nvenc", "hwupload_cuda")])
 def test_hardware_encode_uploads_last(hwaccel, upload):
-    cmd = _build_ffmpeg_cmd("in.mkv", 0, hwaccel=hwaccel, hw_decode=False,
-                            video_info=HD)
+    cmd = _build_ffmpeg_cmd("in.mkv", 0, hwaccel=hwaccel, video_info=HD)
     vf = cmd[cmd.index("-vf") + 1]
     assert vf.endswith(f"format=nv12,{upload}") and "pad=1920:1080" in vf
+
+
+H264 = {"codec_name": "h264", "pix_fmt": "yuv420p", "height": 1080}
+HEVC_4K = {**HDR, "codec_name": "hevc", "pix_fmt": "yuv420p10le", "height": 2160}
+
+
+def test_decoding_and_encoding_on_different_gpus():
+    cmd, vf = _vf(hwaccel="vaapi", hwaccel_device="/dev/dri/renderD128",
+                  decode_hwaccel="vaapi", decode_device="/dev/dri/renderD129", video_info=H264)
+    assert "vaapi=va:/dev/dri/renderD128" in cmd and "vaapi=dec:/dev/dri/renderD129" in cmd
+    # Without this the encoder silently follows the decoder's GPU.
+    assert cmd[cmd.index("-filter_hw_device") + 1] == "va"
+    assert cmd[cmd.index("-hwaccel_device") + 1] == "dec"
+    assert vf.startswith("hwdownload,format=nv12")
+
+
+@pytest.mark.parametrize("decoder,scaler", [("vaapi", "scale_vaapi"), ("nvdec", "scale_cuda")])
+def test_4k_is_shrunk_before_leaving_the_gpu(decoder, scaler):
+    _, vf = _vf(decode_hwaccel=decoder, video_info=HEVC_4K, max_height=1080)
+    assert vf.startswith(scaler + "=") and "hwdownload,format=p010le" in vf
+    _, vf = _vf(decode_hwaccel=decoder, video_info=HEVC_4K, max_height=2160)
+    assert scaler not in vf
+
+
+@pytest.mark.parametrize("info", [None, {**H264, "codec_name": "mpeg4"}, {**H264, "pix_fmt": "yuv444p"}])
+def test_formats_gpus_cant_decode_use_the_cpu(info):
+    cmd, vf = _vf(decode_hwaccel="vaapi", video_info=info)
+    assert "-hwaccel" not in cmd and "hwdownload" not in vf
+
+
+@pytest.mark.parametrize("size,only_4k,decoder", [
+    ((1920, 1080), True, "none"), ((3840, 2160), True, "vaapi"),
+    ((3840, 1600), True, "vaapi"),                  # widescreen 4K movie
+    ((1920, 1080), False, "vaapi"),
+])
+@pytest.mark.asyncio
+async def test_gpu_decoding_only_for_4k(monkeypatch, size, only_4k, decoder):
+    first = []
+
+    def build(*args, **kwargs):
+        first.append(kwargs["decode_hwaccel"])
+        return ["true"]
+
+    monkeypatch.setattr(stream_proxy, "_build_ffmpeg_cmd", build)
+    settings = _TranscodeSettings(Channel(decode_hwaccel="vaapi", decode_4k_only=only_4k))
+    entry = type("Entry", (), {"title": "x", "id": 1})()
+    seg = stream_proxy._Segment(entry, 0, settings, 1, "x.mkv", None, 5, 0.0,
+                                {"width": size[0], "height": size[1]})
+    await seg.task
+    assert first[0] == decoder
 
 
 def test_continuity_fixer():

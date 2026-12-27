@@ -70,6 +70,14 @@ class Channel(Base):
     # for vaapi when a machine has more than one GPU. Blank = auto-detect.
     hwaccel_device = Column(String(255), nullable=True)
 
+    # Which hardware decodes the source files: "none" (CPU) | "vaapi" | "nvdec".
+    # May be a different GPU from the one encoding.
+    decode_hwaccel = Column(String(20), nullable=False, default="none")
+    decode_device = Column(String(255), nullable=True)
+    # Use decode_hwaccel only for 4K and larger files. Smaller ones are often
+    # faster on the CPU, because frames have to be copied back from the GPU.
+    decode_4k_only = Column(Boolean, nullable=False, default=True)
+
     # Unused: the fixed output format it used to switch on is now permanent.
     # Still mapped because databases created while it was an option have it as
     # NOT NULL without a default.

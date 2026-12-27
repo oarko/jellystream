@@ -70,6 +70,9 @@ drive automatic schedule generation.
     "transcode_preset": "veryfast",
     "hwaccel": "none",
     "hwaccel_device": null,
+    "decode_hwaccel": "none",
+    "decode_device": null,
+    "decode_4k_only": true,
     "bug_image_path": null,
     "bug_enabled": false,
     "bug_position": "bottom-right",
@@ -177,6 +180,9 @@ their defaults):
   "transcode_preset": "veryfast",
   "hwaccel": "none",
   "hwaccel_device": null,
+  "decode_hwaccel": "none",
+  "decode_device": null,
+  "decode_4k_only": true,
   "bug_enabled": false,
   "bug_position": "bottom-right",
   "bug_interval_seconds": 0,
@@ -196,7 +202,9 @@ HEVC; SDR sources are mapped into it; rejected with 400 when `hwaccel` is `"none
 an `"hdr"` channel, schedule only HDR titles. Channels with `hwaccel` `"none"` only schedule HDR
 titles if `allow_cpu_hdr` is true. `output_aspect`: `"16:9"` | `"4:3"`; other shapes get black bars. `output_fps`: constant output frame rate — `"24000/1001"` | `"25"` | `"30000/1001"` | `"60000/1001"`. `transcode_preset`: one of `ultrafast`,
 `superfast`, `veryfast`, `faster`, `fast`, `medium` (ignored by the `vaapi` hwaccel path).
-`hwaccel`: `"none"` | `"vaapi"` | `"qsv"` | `"nvenc"`. `bug_position`: `"top-left"` |
+`hwaccel`: `"none"` | `"vaapi"` | `"qsv"` | `"nvenc"`. `decode_hwaccel`: `"none"` (CPU) | `"vaapi"` |
+`"nvdec"`, with `decode_device` choosing the GPU; it may differ from `hwaccel_device`. Send the two together.
+`decode_4k_only`: use that GPU only for 4K and larger files, and the CPU for the rest. `bug_position`: `"top-left"` |
 `"top-right"` | `"bottom-left"` | `"bottom-right"` | `"center"`. `bug_interval_seconds`: `0`
 means always visible; otherwise the graphic appears for `bug_duration_seconds` every
 `bug_interval_seconds`. `bug_scale_percent` caps the graphic's *width* as a % of the video's
@@ -864,28 +872,30 @@ git checkout.
 
 CPU, threads, free memory, ffmpeg version, and `encoders`: every encoder this machine could use, each
 with an `id`, `label`, `hwaccel`, `device`, and `problem` (why it can't be used, or `null`).
+`decoders` is the same for reading source files.
 
 ### Performance test
 
-Measures how many channels each encoder can stream at once, using the same ffmpeg commands as real
-channels on a generated "1080p show" and "4K HDR movie". Test clips and the last report are kept in
-`data/benchmark/`.
+Finds out which encoders and decoders really work, then measures how many channels every combination of
+encoder, preset and decoder can stream at once, for each kind of channel (720p to 4K, SDR and HDR10) and
+source file (a generated "1080p show" and "4K HDR movie"). It uses the same ffmpeg commands as real
+channels. Test clips and the last complete report are kept in `data/benchmark/`.
 
-**POST** `/api/system/benchmark`
+**POST** `/api/system/benchmark` — start it in the background (no body). `202`, or `409` if one is already
+running. It pauses by itself while someone is watching a channel.
 
-```json
-{ "encoders": ["none", "vaapi:/dev/dri/renderD128"], "max_height": 1080, "output_aspect": "16:9",
-  "output_fps": "24000/1001", "output_audio": "stereo", "output_range": "sdr", "preset": "veryfast",
-  "force": false }
-```
+**GET** `/api/system/benchmark` — `running`, `step`, `done`, `total`, `seconds_left`, and `report` (partial
+while running, otherwise the last one):
 
-Only `encoders` (ids from `/hardware`) is required. Returns `202` and runs in the background. `409` if
-someone is watching a channel (send `force: true` to run anyway), `423` if a test is already running.
-
-**GET** `/api/system/benchmark` — `running`, `step`, `done`, `total`, and `report` (partial while
-running, otherwise the last one). Each result has `status` (`"ok"` | `"failed"` + `error`), `channels`
-(estimate with 20% in reserve), `tight` (one channel, only just), `limited_by` (`"speed"` | `"memory"` |
-`"encoder"`), `single_speed`/`total_speed` (× real time) and `stream_memory_mb`.
+- `encoders` / `decoders`: as in `/hardware`, with `problem` filled in for any that failed when tried.
+  A GPU decoder has `check`: how many files (test clips and a random pick of scheduled ones) were compared
+  with CPU decoding, and `bad_files` where the picture was damaged. Those with a `problem` aren't tested further
+- `outputs`, `sources`: the kinds of channel and file tested
+- `results`: one per combination of `output`, `source`, `encoder`, `decoder` and `preset` (`null` for
+  VAAPI, which has none). `status` is `"ok"`, `"failed"` (+ `error`) or `"skipped"` (an easier combination
+  already failed or was too slow). `channels` is an estimate with 20% in reserve; `tight` means one
+  channel, only just; `limited_by` is `"cpu"` | `"gpu"` | `"memory"` | `"encoder"`; also `cpu_percent`,
+  `single_speed`/`total_speed` (× real time) and `stream_memory_mb`
 
 **DELETE** `/api/system/benchmark` — stop the running test.
 

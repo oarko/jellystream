@@ -54,6 +54,9 @@ class CreateChannelRequest(BaseModel):
     output_range: str = "sdr"           # "sdr" | "hdr" (HDR10; needs hwaccel or allow_cpu_hdr)
     hdr_only: bool = False              # HDR channels: only schedule HDR titles
     allow_cpu_hdr: bool = False         # do HDR work on the CPU when there's no GPU
+    decode_hwaccel: str = "none"        # "none" (CPU) | "vaapi" | "nvdec"
+    decode_device: Optional[str] = None # e.g. "/dev/dri/renderD129"; may differ from hwaccel_device
+    decode_4k_only: bool = True         # decode smaller files on the CPU
     transcode_preset: str = "veryfast"
     hwaccel: str = "none"               # "none" | "vaapi" | "qsv" | "nvenc"
     hwaccel_device: Optional[str] = None
@@ -97,6 +100,9 @@ class UpdateChannelRequest(BaseModel):
     output_range: Optional[str] = None
     hdr_only: Optional[bool] = None
     allow_cpu_hdr: Optional[bool] = None
+    decode_hwaccel: Optional[str] = None    # sent together with decode_device
+    decode_device: Optional[str] = None
+    decode_4k_only: Optional[bool] = None
     output_aspect: Optional[str] = None
     transcode_preset: Optional[str] = None
     hwaccel: Optional[str] = None

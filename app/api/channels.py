@@ -17,7 +17,9 @@ from app.models.channel_collection_source import ChannelCollectionSource
 from app.models.channel_series import ChannelOrderedSeries, ChannelSeriesProgress
 from app.models.genre_filter import GenreFilter
 from app.models.schedule_entry import ScheduleEntry
+from app.models.sub_channel import SubChannel
 from app.api.schemas import CreateChannelRequest, UpdateChannelRequest, RegisterLiveTVRequest
+from app.services.sub_channels import describe_version
 
 logger = get_logger(__name__)
 router = APIRouter()
@@ -167,8 +169,9 @@ def _channel_to_dict(channel: Channel) -> dict:
     }
 
 
-async def _attach_relations(channel_id: int, d: dict, db: AsyncSession) -> dict:
-    """Attach libraries and genre_filters to a channel dict."""
+async def _attach_relations(channel: Channel, d: dict, db: AsyncSession) -> dict:
+    """Attach libraries, filters, sub-channels etc. to a channel dict."""
+    channel_id = channel.id
     lib_result = await db.execute(
         select(ChannelLibrary).where(ChannelLibrary.channel_id == channel_id)
     )
@@ -206,6 +209,15 @@ async def _attach_relations(channel_id: int, d: dict, db: AsyncSession) -> dict:
         {"series_key": s.series_key, "series_name": s.series_name}
         for s in os_result.scalars().all()
     ]
+
+    sub_result = await db.execute(
+        select(SubChannel).where(SubChannel.channel_id == channel.id).order_by(SubChannel.position)
+    )
+    d["sub_channels"] = [
+        {"id": s.id, "enabled": s.enabled, "show_in_guide": s.show_in_guide,
+         **describe_version(channel, s)}
+        for s in sub_result.scalars().all()
+    ]
     return d
 
 
@@ -220,7 +232,7 @@ async def get_channels(db: AsyncSession = Depends(get_db)):
 
     output = []
     for ch in channels:
-        d = await _attach_relations(ch.id, _channel_to_dict(ch), db)
+        d = await _attach_relations(ch, _channel_to_dict(ch), db)
         output.append(d)
 
     logger.info(f"get_channels: returned {len(output)} channels")
@@ -240,7 +252,7 @@ async def get_channel(channel_id: int, db: AsyncSession = Depends(get_db)):
         logger.warning(f"get_channel: channel {channel_id} not found")
         raise HTTPException(status_code=404, detail="Channel not found")
 
-    d = await _attach_relations(channel_id, _channel_to_dict(channel), db)
+    d = await _attach_relations(channel, _channel_to_dict(channel), db)
     logger.info(f"get_channel: returned channel '{channel.name}' (id={channel_id})")
     return d
 
@@ -527,7 +539,7 @@ async def delete_channel(channel_id: int, db: AsyncSession = Depends(get_db)):
     Delete a channel.
 
     Also removes everything that belongs to it: schedule, libraries, genre
-    filters, collection sources and series ordering.
+    filters, collection sources, series ordering and sub-channels.
     """
     logger.debug(f"delete_channel called: channel_id={channel_id}")
     result = await db.execute(select(Channel).where(Channel.id == channel_id))
@@ -545,7 +557,7 @@ async def delete_channel(channel_id: int, db: AsyncSession = Depends(get_db)):
     # the same id can't inherit them.
     for model in (
         ScheduleEntry, ChannelLibrary, GenreFilter, ChannelCollectionSource,
-        ChannelOrderedSeries, ChannelSeriesProgress,
+        ChannelOrderedSeries, ChannelSeriesProgress, SubChannel,
     ):
         await db.execute(delete(model).where(model.channel_id == channel_id))
     await db.delete(channel)

@@ -269,6 +269,51 @@ Fetches from Jellyfin, so it can take a few seconds.
 { "message": "Schedule generated: 142 entries created", "count": 142 }
 ```
 
+### Sub-channels
+
+Other versions of a channel, e.g. a low-bitrate one for phones. They play the channel's schedule
+and use its logo and on-screen graphic. Each version being watched is a separate encode.
+
+- **GET** `/api/channels/{id}/sub-channels` — `{main, sub_channels}`
+- **POST** `/api/channels/{id}/sub-channels` — add one (at most 9 per channel)
+- **PUT** `/api/channels/{id}/sub-channels/{sub_id}` — replace all its settings
+- **DELETE** `/api/channels/{id}/sub-channels/{sub_id}`
+
+```json
+{
+  "name": "Mobile",
+  "channel_number": null,
+  "enabled": true,
+  "show_in_guide": true,
+  "transcode_max_height": 720,
+  "output_audio": "stereo",
+  "output_range": "sdr",
+  "max_bitrate_kbps": 3000,
+  "follow_remote_limit": true,
+  "follow_user_id": null
+}
+```
+
+- `channel_number`: `null` follows the channel's number (101 → 101.1, 101.7 → 101.71)
+- `show_in_guide`: `false` leaves it out of the M3U and XMLTV; its stream still works
+- `transcode_max_height`, `output_audio`, `output_range`, `transcode_preset`, `hwaccel` (with
+  `hwaccel_device`), `decode_hwaccel` (with `decode_device`): `null` = same as the channel
+- `max_bitrate_kbps`: limit for the whole stream, audio and packaging included
+- `follow_remote_limit`: also stay about 10% under the media server's limit for remote viewers, with
+  a smaller picture if needed. Uses the lowest limit of any user who can watch remotely, or that of
+  `follow_user_id`. A new limit applies from the next program; the picture size only changes
+  when the stream restarts
+
+Each sub-channel's `version` holds the resulting number, height and bitrate.
+
+### Channel numbers
+
+- **GET** `/api/channels/numbering?start=100` — suggest whole numbers for all channels. Without
+  `start`, channels keep their whole number where it's free (101.1, 101.2, 109.1 → 101, 102, 109)
+- **PUT** `/api/channels/numbering` — `{"numbers": [{"channel_id": 1, "number": "101"}], "dry_run": false}`.
+  All or nothing: `400` if two channels or sub-channels would share a number. `dry_run` only
+  returns the resulting line-up and its `problems`
+
 ### Register with Jellyfin Live TV
 
 **POST** `/api/channels/{id}/register-livetv`
@@ -712,16 +757,24 @@ Response includes `Cache-Control: no-cache` headers so Jellyfin always fetches f
 Serves the `.jpg` sidecar image for a schedule entry (read from `thumbnail_path`).
 Returns 404 if no thumbnail is available or the file is not on disk.
 
+### Versions
+
+**GET** `/api/livetv/versions/{channel_id}?max_bitrate_kbps=4000&max_height=1080&hdr=false`
+
+Every enabled version of a channel (itself first), and the one that suits a viewer with these limits
+as `chosen`. For media server plugins. Leave out whatever isn't known; with no limits at all the
+channel itself is chosen.
+
 ### Stream (HEAD probe)
 
-**HEAD** `/api/livetv/stream/{channel_id}`
+**HEAD** `/api/livetv/stream/{channel_id}` or `/api/livetv/stream/{channel_id}/{sub_channel_id}`
 
 Returns `200` with `Content-Type: video/mp2t` without starting ffmpeg.
 Jellyfin probes streams this way before opening them.
 
 ### Stream (GET)
 
-**GET** `/api/livetv/stream/{channel_id}`
+**GET** `/api/livetv/stream/{channel_id}` or `/api/livetv/stream/{channel_id}/{sub_channel_id}`
 
 Attaches the caller to this channel's shared live MPEG-TS stream, joining mid-programme at the
 correct time offset — just like real broadcast TV. **One ffmpeg pipeline is shared per
@@ -899,6 +952,13 @@ while running, otherwise the last one):
   `single_speed`/`total_speed` (× real time) and `stream_memory_mb`
 
 **DELETE** `/api/system/benchmark` — stop the running test.
+
+### Remote limits
+
+**GET** `/api/system/remote-limits`
+
+The media server's bitrate limits for viewers outside the home network, in kbit/s (`0` = none):
+`{available, server_kbps, lowest_kbps, users: [{id, name, limit_kbps}]}`.
 
 ### Set update channel
 

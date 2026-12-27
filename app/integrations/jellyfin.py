@@ -76,6 +76,15 @@ class JellyfinClient:
                 logger.info(f"get_users: returned {len(users)} users")
                 return users
 
+    async def get_server_configuration(self) -> Dict[str, Any]:
+        """Get the server's settings (needs an admin key)."""
+        logger.debug("get_server_configuration called")
+        async with aiohttp.ClientSession() as session:
+            url = f"{self.base_url}/System/Configuration"
+            async with session.get(url, headers=self.headers) as response:
+                response.raise_for_status()
+                return await response.json()
+
     async def get_current_user(self) -> Optional[Dict[str, Any]]:
         """
         Get the first user (usually the admin/API key owner).

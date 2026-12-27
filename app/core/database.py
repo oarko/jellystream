@@ -57,6 +57,7 @@ async def init_db():
     import app.models.collection_item
     import app.models.channel_collection_source
     import app.models.channel_series
+    import app.models.sub_channel
 
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)

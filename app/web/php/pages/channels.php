@@ -67,6 +67,7 @@ $channels = $response['success'] ? ($response['data'] ?? []) : [];
         <h1>📺 Channels</h1>
         <div style="display:flex;gap:8px;">
             <a href="../index.php" class="btn btn-secondary">← Dashboard</a>
+            <a href="renumber.php" class="btn btn-secondary">Renumber</a>
             <a href="channel_edit.php" class="btn btn-primary">+ New Channel</a>
         </div>
     </div>
@@ -140,6 +141,23 @@ $channels = $response['success'] ? ($response['data'] ?? []) : [];
                     </div>
                 </td>
             </tr>
+            <?php foreach ($ch['sub_channels'] ?? [] as $sc): ?>
+            <tr>
+                <td class="ch-num"><?php echo htmlspecialchars($sc['number']); ?></td>
+                <td style="padding-left:32px;">
+                    ↳ <?php echo htmlspecialchars($sc['name']); ?>
+                    <small style="color:#888;"><?php echo intval($sc['height']) . 'p ' . strtoupper(htmlspecialchars($sc['range'])) . ', up to ' . round($sc['bitrate_kbps'] / 1000, 1) . ' Mb/s'; ?></small>
+                </td>
+                <td></td>
+                <td></td>
+                <td>
+                    <?php if (!$sc['enabled']): ?><span class="badge badge-off">Disabled</span>
+                    <?php elseif (!$sc['show_in_guide']): ?><span class="badge badge-manual">Not listed</span>
+                    <?php else: ?><span class="badge badge-on">Enabled</span><?php endif; ?>
+                </td>
+                <td><a href="channel_edit.php?id=<?php echo $ch['id']; ?>#sub-channels" class="btn btn-secondary" style="font-size:12px;">Edit</a></td>
+            </tr>
+            <?php endforeach; ?>
         <?php endforeach; ?>
         </tbody>
     </table>

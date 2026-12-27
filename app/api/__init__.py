@@ -2,12 +2,15 @@
 
 from fastapi import APIRouter
 
-from app.api import streams, schedules, channels, jellyfin, livetv, collections, system
+from app.api import streams, schedules, channels, jellyfin, livetv, collections, system, lineup
 
 router = APIRouter()
 
 # Legacy streams router (kept for backward compatibility)
 router.include_router(streams.router, prefix="/streams", tags=["streams"])
+
+# Before the channels router: both use /channels, see lineup.py
+router.include_router(lineup.router, prefix="/channels", tags=["channels"])
 
 # New channels router (replaces streams for Phase 1+)
 router.include_router(channels.router, prefix="/channels", tags=["channels"])

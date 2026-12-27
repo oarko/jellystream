@@ -121,6 +121,8 @@ $public_url_is_local = in_array(
             .form-actions .btn,
             .form-actions a.btn { text-align: center; width: 100%; }
         }
+        #sub-list .nowrap { white-space: nowrap; }
+        #sub-list .btn { padding: 6px 12px; font-size: 12px; }
     </style>
 </head>
 <body>
@@ -689,6 +691,96 @@ $public_url_is_local = in_array(
     </div>
 
 <?php if ($is_edit): ?>
+    <!-- Sub-channels (script: static/js/sub_channels.js) -->
+    <div class="card" id="sub-channels">
+        <h2>Sub-Channels</h2>
+        <div class="hint" style="margin-bottom:12px;">
+            Other versions of this channel, such as a low-bitrate one for phones. They play the same
+            schedule. Each version being watched is encoded separately, so it counts as another stream.
+        </div>
+        <div class="table-scroll" id="sub-list"></div>
+        <button class="btn btn-secondary" id="sub-add" type="button" onclick="editSub()" style="margin-top:12px;">+ Add Sub-Channel</button>
+        <div id="sub-form" hidden style="margin-top:16px;border-top:1px solid #333;padding-top:16px;">
+            <h2 id="sub-form-title"></h2>
+            <div class="form-group">
+                <label for="sub-name">Name</label>
+                <input type="text" id="sub-name" maxlength="100">
+                <div class="hint">Shown after the channel's name, like "Movies (Mobile)".</div>
+            </div>
+            <div class="form-group">
+                <label for="sub-number">Number</label>
+                <input type="text" id="sub-number" maxlength="10" placeholder="Automatic" oninput="showSubNumber()">
+                <div class="hint">Leave empty to follow the channel's number: 101 gives 101.1.</div>
+                <div class="hint" id="sub-number-hint" style="color:#ffd54f;" hidden>
+                    This will be <span id="sub-number-auto"></span>, which some players sort oddly.
+                    <a href="renumber.php" style="color:#00A4DC;">Renumber your channels</a> to whole numbers first for a tidier one.
+                </div>
+            </div>
+            <div class="form-group">
+                <div class="toggle-row">
+                    <label class="switch"><input type="checkbox" id="sub-enabled"><span class="slider"></span></label>
+                    <label for="sub-enabled">Enabled</label>
+                </div>
+                <div class="toggle-row">
+                    <label class="switch"><input type="checkbox" id="sub-guide"><span class="slider"></span></label>
+                    <label for="sub-guide">Show as its own channel</label>
+                </div>
+                <div class="hint">When off, it's left out of the playlist and guide. For setups where a media server plugin picks the version.</div>
+            </div>
+            <div class="form-group">
+                <label for="sub-height">Resolution</label>
+                <select id="sub-height"></select>
+            </div>
+            <div class="form-group">
+                <label for="sub-bitrate">Maximum Bitrate (Mb/s)</label>
+                <input type="number" id="sub-bitrate" min="0.3" max="100" step="0.1" oninput="showSubLimit()">
+                <div class="hint" id="sub-bitrate-hint"></div>
+            </div>
+            <div class="form-group">
+                <div class="toggle-row">
+                    <label class="switch"><input type="checkbox" id="sub-follow" onchange="showSubLimit()"><span class="slider"></span></label>
+                    <label for="sub-follow">Follow Jellyfin's remote limit</label>
+                </div>
+                <div class="hint">
+                    Also stays under the bitrate limit for remote viewers set in Jellyfin. The quality chosen
+                    inside each app isn't included, because Jellyfin doesn't share it.
+                </div>
+                <div class="hint" id="sub-limit-hint" style="color:#ffd54f;"></div>
+            </div>
+            <div class="form-group" id="sub-user-group" hidden>
+                <label for="sub-user">Whose Limit</label>
+                <select id="sub-user" onchange="showSubLimit()"></select>
+            </div>
+            <div class="form-group">
+                <label for="sub-audio">Audio</label>
+                <select id="sub-audio"></select>
+            </div>
+            <div class="form-group">
+                <label for="sub-range">Picture</label>
+                <select id="sub-range"></select>
+                <div class="hint">SDR is the safest choice for phones and browsers.</div>
+            </div>
+            <div class="form-group">
+                <label for="sub-encoder">Encode On</label>
+                <select id="sub-encoder"></select>
+            </div>
+            <div class="form-group">
+                <label for="sub-decoder">Decode Video On</label>
+                <select id="sub-decoder"></select>
+            </div>
+            <div class="form-group">
+                <label for="sub-preset">Encode Preset</label>
+                <select id="sub-preset"></select>
+                <div class="hint">Not used by VAAPI.</div>
+            </div>
+            <div class="form-actions">
+                <button class="btn btn-secondary" type="button" onclick="closeSub()">Cancel</button>
+                <button class="btn btn-primary" type="button" onclick="saveSub()">Save Sub-Channel</button>
+            </div>
+        </div>
+        <div id="sub-status" style="font-size:13px;margin-top:10px;"></div>
+    </div>
+
     <!-- Jellyfin Live TV Registration -->
     <div class="card" id="livetv-card">
         <h2>Jellyfin Live TV Registration</h2>
@@ -1528,5 +1620,8 @@ loadCollections();
     await Promise.all(fetches);
 })();
 </script>
+<?php if ($is_edit): ?>
+<script src="/static/js/sub_channels.js?v=<?php echo filemtime(__DIR__ . '/../static/js/sub_channels.js'); ?>"></script>
+<?php endif; ?>
 </body>
 </html>

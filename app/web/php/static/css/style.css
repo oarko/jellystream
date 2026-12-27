@@ -339,3 +339,8 @@ input:checked + .slider::before { transform: translateX(20px); }
     .links { gap: 8px; }
     .link-btn { flex: 1 1 calc(50% - 8px); text-align: center; }
 }
+
+/* .btn and others set display, which would otherwise win over the attribute */
+[hidden] { display: none !important; }
+
+.btn:disabled { opacity: 0.45; cursor: not-allowed; }

@@ -119,6 +119,40 @@ class UpdateChannelRequest(BaseModel):
     logo_use_bug_image: Optional[bool] = None
 
 
+class SubChannelConfig(BaseModel):
+    """
+    Body for POST and PUT /api/channels/{id}/sub-channels. None = same as the
+    channel. See app/models/sub_channel.py for field semantics.
+    """
+    name: str
+    channel_number: Optional[str] = None        # None = follows the channel's number
+    enabled: bool = True
+    show_in_guide: bool = True
+    transcode_max_height: Optional[int] = None
+    output_range: Optional[str] = None          # "sdr" | "hdr"
+    output_audio: Optional[str] = None          # "stereo" | "5.1"
+    transcode_preset: Optional[str] = None
+    hwaccel: Optional[str] = None
+    hwaccel_device: Optional[str] = None
+    decode_hwaccel: Optional[str] = None
+    decode_device: Optional[str] = None
+    max_bitrate_kbps: Optional[int] = None      # whole stream, None = no extra limit
+    follow_remote_limit: bool = False
+    follow_user_id: Optional[str] = None        # None = the lowest limit of any user
+    follow_user_name: Optional[str] = None
+
+
+class ChannelNumber(BaseModel):
+    channel_id: int
+    number: str
+
+
+class RenumberRequest(BaseModel):
+    """Request body for PUT /api/channels/numbering"""
+    numbers: List[ChannelNumber]
+    dry_run: bool = False
+
+
 # ─── Schedule Schemas ─────────────────────────────────────────────────────────
 
 class CreateScheduleEntryRequest(BaseModel):

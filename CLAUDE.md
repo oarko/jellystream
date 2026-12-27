@@ -62,6 +62,7 @@ jellystream/
 │   │   ├── collections.py     # Collection CRUD + import + verify + thumbnail
 │   │   ├── schedules.py       # Schedule management
 │   │   ├── jellyfin.py        # Jellyfin integration endpoints (browse, image proxy, etc.)
+│   │   ├── lineup.py          # Sub-channels + channel numbering (registered before channels.py)
 │   │   ├── livetv.py          # M3U/XMLTV generation + stream proxy route
 │   │   ├── system.py          # Version info + read-only GitHub update check
 │   │   └── schemas.py         # Pydantic request/response models
@@ -77,10 +78,14 @@ jellystream/
 │   │   ├── collection.py        # Collection entity
 │   │   ├── collection_item.py   # Items within a collection
 │   │   ├── channel_series.py    # In-order series chosen per channel + saved progress
+│   │   ├── sub_channel.py       # Other versions of a channel (NULL setting = same as the channel)
 │   │   ├── genre_filter.py
 │   │   └── schedule_entry.py
 │   ├── services/         # Business logic services
 │   │   ├── collection_service.py  # NFO/thumbnail enrichment + file verify
+│   │   ├── bitrate.py             # Splitting a bitrate limit, picture size for a bitrate (no I/O)
+│   │   ├── remote_limit.py        # Media server's bitrate limit for remote viewers
+│   │   ├── sub_channels.py        # Channel numbers, describing and choosing versions
 │   │   ├── episode_order.py       # Multi-part / combined-file / in-order rules (no I/O)
 │   │   ├── schedule_generator.py  # Genre-based schedule builder + NFO parsing
 │   │   ├── stream_proxy.py        # ffmpeg stream proxy with offset
@@ -271,6 +276,11 @@ See [docs/API.md](docs/API.md) for comprehensive documentation.
   as bug-image). Saved even while `logo_use_bug_image` is true — just not served until it's false
 - `DELETE /api/channels/{id}/logo-image` — Remove the dedicated logo (never touches the bug image)
 
+### Line-up (`app/api/lineup.py`)
+**CRITICAL: registered BEFORE `channels.py`, or `/channels/numbering` is taken for a channel id**
+- `GET|POST /api/channels/{id}/sub-channels`, `PUT|DELETE /api/channels/{id}/sub-channels/{sub_id}`
+- `GET /api/channels/numbering?start=`, `PUT /api/channels/numbering` (`dry_run` to preview)
+
 ### Schedules (`app/api/schedules.py`)
 - `GET /api/schedules/channel/{channel_id}` — Get schedule (default: -3h to +7d)
 - `GET /api/schedules/channel/{channel_id}/now` — What is currently playing
@@ -307,6 +317,8 @@ See [docs/API.md](docs/API.md) for comprehensive documentation.
 - `GET /api/livetv/m3u/{channel_id}` — M3U for one channel
 - `GET /api/livetv/xmltv/all` — XMLTV EPG for all (3hr back, 7d forward)
 - `GET /api/livetv/xmltv/{channel_id}` — XMLTV EPG for one channel
+- `GET /api/livetv/versions/{channel_id}` — A channel's versions, and the one that suits given limits
+- `GET /api/livetv/stream/{channel_id}/{sub_id}` — Stream of a sub-channel
 - `GET /api/livetv/thumbnail/{entry_id}` — Serve `.jpg` sidecar for a schedule entry
 - `HEAD /api/livetv/stream/{channel_id}` — Probe endpoint (Jellyfin uses before GET)
 - `GET /api/livetv/stream/{channel_id}` — ffmpeg proxy stream at current offset
@@ -885,7 +897,30 @@ on elements it may have already destroyed).
   test clips and random scheduled files
 - GPU names come from the driver (via ffmpeg's log), so they also work in containers without `pci.ids`
 
+### ✅ Phase 3.3 — Sub-Channels, Remote Limit, Renumbering (complete)
+- `SubChannel`: another version of a channel's stream. No schedule of its own; `_TranscodeSettings(channel,
+  sub, limit)` puts its non-NULL settings over the channel's. Hubs are keyed `(channel_id, sub_id)`, so
+  versions are separate encodes and can be a few seconds apart
+- Streams at `/api/livetv/stream/{channel}/{sub}`. Jellyfin identifies M3U channels by stream URL, so
+  renumbering keeps favourites. Guide id `{channel}-sub{sub}`: a plain number could be taken for a channel number
+- `max_bitrate_kbps` covers the whole stream. `split_bitrate()`'s overhead was measured with VAAPI
+- `follow_remote_limit`: `remote_limit.py` reads the server's and each user's limit (a user's own one wins,
+  as in Jellyfin). Bitrate follows at the next entry, but the picture size is fixed while the hub runs.
+  `last_limit_kbps` is used while the server can't be reached. The quality set inside a player app can't be read
+- `choose_version()` (`GET /api/livetv/versions/{id}`) is the one place that decides which version suits a viewer.
+  Media server plugins are optional connectors that call it; everything must work without them
+
 ### 🚧 Planned (Phase 3+)
+- Captions. One subtitle lookup feeding several ways to deliver them:
+  - Burned in, as a sub-channel setting (text subtitles first, then image-based ones). For players that can't
+    show HLS captions, which includes Jellyfin's (tested by the project owner, December 2026)
+  - HLS with a selectable WebVTT track, the preferred way where players support it: an extra address per
+    channel that reuses the video already being encoded, so everyone shares one encode
+  - DVB subtitles in MPEG-TS only if needed: ffmpeg can't turn text into them (they are pictures), and text
+    formats end up in MPEG-TS as unlabelled data
+- Optional Jellyfin plugin: reads the app's bitrate limit and capabilities at playback start and plays
+  the version chosen by `choose_version()`. Emby could get its own; Plex needs numbered sub-channels
+- Web interface redesign
 - Channel dashboard with "now playing" and "up next"
 - Episode/movie deselection per channel
 - Filler content: commercials, bumpers, static image, next-show-immediate

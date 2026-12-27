@@ -19,6 +19,10 @@ from app.core.database import get_db
 from app.core.logging_config import get_logger
 from app.models.channel import Channel
 from app.models.schedule_entry import ScheduleEntry
+from app.models.sub_channel import SubChannel
+from app.services.sub_channels import (
+    choose_version, describe_version, main_number, number_key, sub_number, version_name,
+)
 
 logger = get_logger(__name__)
 router = APIRouter()
@@ -57,32 +61,56 @@ def _channel_logo_url(channel: Channel) -> Optional[str]:
     return f"{_base_url()}/api/channels/{channel.id}/logo-image"
 
 
-def _m3u_line(channel: Channel) -> str:
-    ch_num = channel.channel_number or f"100.{channel.id}"
-    stream_url = f"{_base_url()}/api/livetv/stream/{channel.id}"
+async def _enabled_channels(db: AsyncSession) -> list:
+    """Enabled channels in number order."""
+    result = await db.execute(select(Channel).where(Channel.enabled == True))
+    return sorted(result.scalars().all(), key=lambda c: (number_key(main_number(c)), c.id))
+
+
+async def _guide_versions(channel: Channel, db: AsyncSession) -> list:
+    """The versions listed for a channel: None (itself), then its sub-channels."""
+    result = await db.execute(
+        select(SubChannel)
+        .where(SubChannel.channel_id == channel.id, SubChannel.enabled == True,
+               SubChannel.show_in_guide == True)
+        .order_by(SubChannel.position)
+    )
+    return [None, *result.scalars().all()]
+
+
+def _guide_id(channel_id: int, sub: Optional[SubChannel]) -> str:
+    """Links an M3U line to its guide. Not a plain number for sub-channels, as players could take it for one."""
+    return f"{channel_id}-sub{sub.id}" if sub else str(channel_id)
+
+
+def _m3u_line(channel: Channel, sub: Optional[SubChannel] = None) -> str:
+    # Quotes would end the attribute, and a line break the entry.
+    name = " ".join(version_name(channel, sub).replace('"', "'").split())
+    ch_num = sub_number(channel, sub) if sub else main_number(channel)
+    stream_url = f"{_base_url()}/api/livetv/stream/{channel.id}" + (f"/{sub.id}" if sub else "")
     logo_url = _channel_logo_url(channel)
     logo_attr = f' tvg-logo="{logo_url}"' if logo_url else ""
     lines = (
-        f'#EXTINF:-1 tvg-id="{channel.id}" tvg-name="{channel.name}" '
+        f'#EXTINF:-1 tvg-id="{_guide_id(channel.id, sub)}" tvg-name="{name}" '
         f'tvg-chno="{ch_num}"{logo_attr} group-title="JellyStream",'
-        f'{ch_num} {channel.name}\n'
+        f'{ch_num} {name}\n'
         f'{stream_url}\n'
     )
     return lines
 
 
-def _xmltv_channel(channel: Channel) -> str:
+def _xmltv_channel(channel: Channel, sub: Optional[SubChannel] = None) -> str:
     logo_url = _channel_logo_url(channel)
     icon_line = f'    <icon src="{logo_url}"/>\n' if logo_url else ""
     return (
-        f'  <channel id="{channel.id}">\n'
-        f'    <display-name>{channel.name}</display-name>\n'
+        f'  <channel id="{_guide_id(channel.id, sub)}">\n'
+        f'    <display-name>{_xml_escape(version_name(channel, sub))}</display-name>\n'
         f'{icon_line}'
         f'  </channel>\n'
     )
 
 
-def _xmltv_programme(entry: ScheduleEntry) -> str:
+def _xmltv_programme(entry: ScheduleEntry, sub: Optional[SubChannel] = None) -> str:
     start = entry.start_time.strftime("%Y%m%d%H%M%S +0000")
     stop = entry.end_time.strftime("%Y%m%d%H%M%S +0000")
 
@@ -96,7 +124,7 @@ def _xmltv_programme(entry: ScheduleEntry) -> str:
         sub_title = None
 
     lines = (
-        f'  <programme channel="{entry.channel_id}" start="{start}" stop="{stop}">\n'
+        f'  <programme channel="{_guide_id(entry.channel_id, sub)}" start="{start}" stop="{stop}">\n'
         f'    <title>{main_title}</title>\n'
     )
 
@@ -171,16 +199,12 @@ async def get_all_m3u(db: AsyncSession = Depends(get_db)):
     """Generate M3U playlist for all enabled channels."""
     logger.debug("get_all_m3u called")
 
-    result = await db.execute(
-        select(Channel)
-        .where(Channel.enabled == True)
-        .order_by(Channel.channel_number, Channel.id)
-    )
-    channels = result.scalars().all()
+    channels = await _enabled_channels(db)
 
     m3u = "#EXTM3U\n"
     for ch in channels:
-        m3u += _m3u_line(ch)
+        for version in await _guide_versions(ch, db):
+            m3u += _m3u_line(ch, version)
 
     logger.info(f"get_all_m3u: returned {len(channels)} channels")
     return Response(content=m3u, media_type="application/x-mpegURL")
@@ -198,18 +222,15 @@ async def get_all_xmltv(db: AsyncSession = Depends(get_db)):
     window_start = now - timedelta(hours=3)
     window_end = now + timedelta(days=7)
 
-    result = await db.execute(
-        select(Channel)
-        .where(Channel.enabled == True)
-        .order_by(Channel.channel_number, Channel.id)
-    )
-    channels = result.scalars().all()
+    channels = await _enabled_channels(db)
 
     xmltv = _xmltv_header()
 
     # Channel definitions
+    versions = {ch.id: await _guide_versions(ch, db) for ch in channels}
     for ch in channels:
-        xmltv += _xmltv_channel(ch)
+        for version in versions[ch.id]:
+            xmltv += _xmltv_channel(ch, version)
 
     # Programme entries
     for ch in channels:
@@ -223,8 +244,9 @@ async def get_all_xmltv(db: AsyncSession = Depends(get_db)):
             .order_by(ScheduleEntry.start_time)
         )
         entries = entries_result.scalars().all()
-        for entry in entries:
-            xmltv += _xmltv_programme(entry)
+        for version in versions[ch.id]:
+            for entry in entries:
+                xmltv += _xmltv_programme(entry, version)
 
     xmltv += "</tv>\n"
 
@@ -258,7 +280,9 @@ async def get_channel_m3u(channel_id: int, db: AsyncSession = Depends(get_db)):
         logger.warning(f"get_channel_m3u: channel {channel_id} not found")
         raise HTTPException(status_code=404, detail="Channel not found")
 
-    m3u = "#EXTM3U\n" + _m3u_line(channel)
+    m3u = "#EXTM3U\n"
+    for version in await _guide_versions(channel, db):
+        m3u += _m3u_line(channel, version)
 
     logger.info(f"get_channel_m3u: returned M3U for channel '{channel.name}'")
     return Response(content=m3u, media_type="application/x-mpegURL")
@@ -294,9 +318,12 @@ async def get_channel_xmltv(channel_id: int, db: AsyncSession = Depends(get_db))
     entries = entries_result.scalars().all()
 
     xmltv = _xmltv_header()
-    xmltv += _xmltv_channel(channel)
-    for entry in entries:
-        xmltv += _xmltv_programme(entry)
+    versions = await _guide_versions(channel, db)
+    for version in versions:
+        xmltv += _xmltv_channel(channel, version)
+    for version in versions:
+        for entry in entries:
+            xmltv += _xmltv_programme(entry, version)
     xmltv += "</tv>\n"
 
     logger.info(
@@ -323,13 +350,54 @@ async def get_entry_thumbnail(entry_id: int, db: AsyncSession = Depends(get_db))
     return FileResponse(entry.thumbnail_path, media_type="image/jpeg")
 
 
-# ─── HEAD /api/livetv/stream/{channel_id} ────────────────────────────────────
+# ─── GET /api/livetv/versions/{channel_id} ───────────────────────────────────
+
+@router.get("/versions/{channel_id}")
+async def get_versions(
+    channel_id: int,
+    max_bitrate_kbps: Optional[int] = None,
+    max_height: Optional[int] = None,
+    hdr: Optional[bool] = None,
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    All versions of a channel, and which one suits a viewer with these limits.
+    For media server plugins. Leave out whatever isn't known.
+    """
+    channel = await db.get(Channel, channel_id)
+    if channel is None:
+        raise HTTPException(status_code=404, detail="Channel not found")
+    subs = (await db.execute(
+        select(SubChannel)
+        .where(SubChannel.channel_id == channel_id, SubChannel.enabled == True)
+        .order_by(SubChannel.position)
+    )).scalars().all()
+    versions = [describe_version(channel, s) for s in (None, *subs)]
+    return {"chosen": choose_version(versions, max_bitrate_kbps, max_height, hdr), "versions": versions}
+
+
+async def _check_sub(channel_id: int, sub_id: Optional[int], db: AsyncSession) -> None:
+    """404/403 unless sub_id is None or a usable sub-channel of this channel."""
+    if sub_id is None:
+        return
+    sub = await db.get(SubChannel, sub_id)
+    if sub is None or sub.channel_id != channel_id:
+        raise HTTPException(status_code=404, detail="Sub-channel not found")
+    if not sub.enabled:
+        raise HTTPException(status_code=403, detail="Sub-channel is disabled")
+
+
+# ─── HEAD /api/livetv/stream/{channel_id}[/{sub_id}] ────────────────────────────────────
 # Jellyfin probes streams with HEAD before opening them.  Return 200 + correct
 # Content-Type without starting ffmpeg.
 
 @router.head("/stream/{channel_id}")
-async def stream_channel_head(channel_id: int, db: AsyncSession = Depends(get_db)):
+@router.head("/stream/{channel_id}/{sub_id}")
+async def stream_channel_head(
+    channel_id: int, sub_id: Optional[int] = None, db: AsyncSession = Depends(get_db)
+):
     """Probe endpoint — confirms stream availability without starting ffmpeg."""
+    await _check_sub(channel_id, sub_id, db)
     from app.services.stream_proxy import get_current_entry
     entry = await get_current_entry(channel_id, db)
     if not entry:
@@ -340,12 +408,16 @@ async def stream_channel_head(channel_id: int, db: AsyncSession = Depends(get_db
     )
 
 
-# ─── GET /api/livetv/stream/{channel_id} ─────────────────────────────────────
+# ─── GET /api/livetv/stream/{channel_id}[/{sub_id}] ─────────────────────────────────────
 
 @router.get("/stream/{channel_id}")
-async def stream_channel(channel_id: int, db: AsyncSession = Depends(get_db)):
+@router.get("/stream/{channel_id}/{sub_id}")
+async def stream_channel(
+    channel_id: int, sub_id: Optional[int] = None, db: AsyncSession = Depends(get_db)
+):
     """
-    Proxy the current scheduled item for a channel through ffmpeg.
+    Proxy the current scheduled item for a channel, or one of its sub-channels,
+    through ffmpeg.
 
     Seeks to the correct offset so the viewer joins the stream mid-programme,
     matching what real broadcast TV does.
@@ -362,11 +434,12 @@ async def stream_channel(channel_id: int, db: AsyncSession = Depends(get_db)):
     if not channel.enabled:
         logger.warning(f"stream_channel: channel {channel_id} is disabled")
         raise HTTPException(status_code=403, detail="Channel is disabled")
+    await _check_sub(channel_id, sub_id, db)
 
     try:
         from app.services.stream_proxy import stream_channel as proxy_stream
         logger.info(f"stream_channel: delegating to stream_proxy for channel '{channel.name}'")
-        return await proxy_stream(channel_id, db)
+        return await proxy_stream(channel_id, db, sub_id)
     except ImportError:
         logger.error("stream_channel: stream_proxy service not yet available")
         raise HTTPException(status_code=503, detail="Stream proxy service not available")

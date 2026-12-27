@@ -21,7 +21,7 @@ from pydantic import BaseModel
 
 from app.core.config import settings
 from app.core.logging_config import get_logger
-from app.services import benchmark
+from app.services import benchmark, remote_limit
 
 logger = get_logger(__name__)
 router = APIRouter()
@@ -207,6 +207,21 @@ def _update_env_file(key: str, value: str) -> None:
 
 
 # ── Hardware detection and performance test ──────────────────────────────────
+
+@router.get("/remote-limits")
+async def get_remote_limits():
+    """
+    The media server's bitrate limits for viewers outside the home network, in
+    kbit/s (0 = no limit). `available` is false if they couldn't be read.
+    """
+    try:
+        limits = await remote_limit.get_remote_limits(fresh=True)
+    except Exception as exc:
+        logger.warning(f"get_remote_limits: {exc!r}")
+        return {"available": False, "server_kbps": 0, "lowest_kbps": 0, "users": []}
+    return {"available": True, "server_kbps": limits.server_kbps,
+            "lowest_kbps": limits.limit_for(), "users": limits.users}
+
 
 @router.get("/hardware")
 async def get_hardware():

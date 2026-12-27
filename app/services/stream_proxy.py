@@ -1,6 +1,6 @@
 """ffmpeg-based stream proxy.
 
-One shared pipeline per channel: the first viewer starts it, later viewers
+One shared pipeline per channel (and per sub-channel): the first viewer starts it, later viewers
 attach to the same live MPEG-TS stream instead of spawning another ffmpeg,
 and it stops shortly after the last viewer leaves. The pipeline plays the
 channel's schedule entry by entry (joining the current one at the correct
@@ -19,7 +19,7 @@ from typing import Optional
 from fastapi import HTTPException
 from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from app.core.config import settings
 from app.core.database import AsyncSessionLocal
@@ -27,6 +27,9 @@ from app.core.logging_config import get_logger
 from app.integrations.jellyfin import JellyfinClient
 from app.models.channel import Channel
 from app.models.schedule_entry import ScheduleEntry
+from app.models.sub_channel import SubChannel
+from app.services.bitrate import height_for, split_bitrate, total_bitrate, under_limit
+from app.services.remote_limit import get_remote_limits
 
 logger = get_logger(__name__)
 
@@ -92,7 +95,7 @@ _OUTPUT_ASPECTS = {"16:9": 16 / 9, "4:3": 4 / 3}
 # conversion: 5.1 → stereo is a proper downmix; stereo → 5.1 puts left/right on
 # the front left/right speakers and leaves the others silent.
 # Kept in sync with app/api/channels.py VALID_OUTPUT_AUDIO.
-_OUTPUT_AUDIO = {"stereo": (2, "192k"), "5.1": (6, "384k")}
+_OUTPUT_AUDIO = {"stereo": (2, 192), "5.1": (6, 384)}      # channels, kbit/s
 
 _HDR_TRANSFERS = {"smpte2084", "arib-std-b67"}
 _UNSET_COLOR = {None, "", "unknown", "unspecified", "reserved"}
@@ -461,6 +464,7 @@ def _build_ffmpeg_cmd(
     output_audio: str = "stereo",
     hdr_output: bool = False,
     output_aspect: str = "16:9",
+    max_bitrate: Optional[int] = None,
 ) -> list:
     """
     Build the ffmpeg command for one schedule entry.
@@ -535,6 +539,8 @@ def _build_ffmpeg_cmd(
     output_audio: "stereo" or "5.1" (see _OUTPUT_AUDIO).
     hdr_output: produce HDR10 (HEVC, 10-bit) instead of SDR H.264.
     output_aspect: shape of the output picture, one of _OUTPUT_ASPECTS.
+    max_bitrate: upper limit in kbit/s for the whole stream, audio and
+        packaging included. None = the usual one for the output size.
     """
     # When any -map is present ffmpeg disables automatic stream selection, so
     # we must map both video and audio explicitly.  If ffprobe identified a
@@ -706,6 +712,12 @@ def _build_ffmpeg_cmd(
     # ── Video codec ──────────────────────────────────────────────────────────
     codec = "hevc" if hdr_output else "h264"
     kbps = _video_bitrate(_canvas(max_height)[1], hdr_output)
+    channels, audio_kbps = _OUTPUT_AUDIO[output_audio]
+    buffer_kbits = kbps // 2
+    if max_bitrate:
+        video_kbps, audio_kbps = split_bitrate(max_bitrate, audio_kbps)
+        kbps = min(kbps, video_kbps)
+        buffer_kbits = kbps     # a full second: small budgets need more room to even out
     if hwaccel == "none" and hdr_output:
         cmd += [
             "-c:v", "libx265",
@@ -738,11 +750,10 @@ def _build_ffmpeg_cmd(
     # A keyframe every 2s: a viewer joining an already-running stream can only
     # start decoding at one, so this bounds how long they wait.
     cmd += ["-force_key_frames", "expr:gte(t,n_forced*2)"]
-    cmd += ["-maxrate", f"{kbps}k", "-bufsize", f"{kbps // 2}k"]
+    cmd += ["-maxrate", f"{kbps}k", "-bufsize", f"{buffer_kbits}k"]
 
     # ── Audio ────────────────────────────────────────────────────────────────
-    channels, audio_bitrate = _OUTPUT_AUDIO[output_audio]
-    cmd += ["-c:a", "aac", "-b:a", audio_bitrate, "-ac", str(channels), "-ar", "48000"]
+    cmd += ["-c:a", "aac", "-b:a", f"{audio_kbps}k", "-ac", str(channels), "-ar", "48000"]
     if output_ts_offset > 0:
         cmd += ["-output_ts_offset", f"{output_ts_offset:.3f}"]
     cmd += [
@@ -857,7 +868,7 @@ _HUB_IDLE_GRACE = 15.0                  # keep the pipeline alive this long afte
 _MAX_FAILED_ENTRIES = 5                 # stop the channel after this many entries in a row play nothing
 _IDLE = object()
 
-_hubs: dict = {}
+_hubs: dict = {}       # (channel_id, sub_channel_id or None) -> _ChannelHub
 
 
 class _ContinuityFixer:
@@ -897,7 +908,13 @@ class _ChannelGone(Exception):
 
 
 class _TranscodeSettings:
-    """Plain snapshot of a channel's transcode settings (no ORM object)."""
+    """
+    Plain snapshot of a channel's transcode settings (no ORM object), with a
+    sub-channel's own settings applied on top if one is given.
+
+    limit_kbps: the media server's limit for remote viewers, for a sub-channel
+        that follows it. None or 0 = no limit known.
+    """
 
     __slots__ = (
         "max_height", "preset", "hwaccel", "hwaccel_device",
@@ -906,15 +923,22 @@ class _TranscodeSettings:
         "bug_duration_seconds", "bug_scale_percent",
         "bug_max_height_percent", "bug_opacity_percent",
         "output_fps", "output_audio", "output_aspect", "hdr_output", "allow_cpu_hdr",
+        "max_bitrate",
     )
 
-    def __init__(self, channel: Channel):
-        self.max_height = channel.transcode_max_height
-        self.preset = channel.transcode_preset or "veryfast"
-        self.hwaccel = channel.hwaccel or "none"
-        self.hwaccel_device = channel.hwaccel_device
-        self.decode_hwaccel = channel.decode_hwaccel or "none"
-        self.decode_device = channel.decode_device
+    def __init__(self, channel: Channel, sub: Optional[SubChannel] = None,
+                 limit_kbps: Optional[int] = None):
+        def owner(field):
+            """Whichever of the two decides this setting."""
+            return sub if sub is not None and getattr(sub, field) is not None else channel
+
+        self.max_height = owner("transcode_max_height").transcode_max_height
+        self.preset = owner("transcode_preset").transcode_preset or "veryfast"
+        # A device only makes sense together with its own backend.
+        self.hwaccel = owner("hwaccel").hwaccel or "none"
+        self.hwaccel_device = owner("hwaccel").hwaccel_device
+        self.decode_hwaccel = owner("decode_hwaccel").decode_hwaccel or "none"
+        self.decode_device = owner("decode_hwaccel").decode_device
         self.decode_4k_only = channel.decode_4k_only is not False
         # A bad/missing file on disk is handled by _build_ffmpeg_cmd itself
         # (falls back to no overlay), so only bug_enabled is gated here.
@@ -926,13 +950,29 @@ class _TranscodeSettings:
         self.bug_max_height_percent = channel.bug_max_height_percent or 30
         self.bug_opacity_percent = channel.bug_opacity_percent or 100
         self.output_fps = channel.output_fps or _DEFAULT_OUTPUT_FPS
-        self.output_audio = channel.output_audio or "stereo"
+        self.output_audio = owner("output_audio").output_audio or "stereo"
         self.output_aspect = channel.output_aspect or "16:9"
         self.allow_cpu_hdr = bool(channel.allow_cpu_hdr)
         # The API refuses this combination; ignore HDR here if that's bypassed.
-        self.hdr_output = channel.output_range == "hdr" and (
+        self.hdr_output = owner("output_range").output_range == "hdr" and (
             self.hwaccel != "none" or self.allow_cpu_hdr
         )
+
+        self.max_bitrate = sub.max_bitrate_kbps if sub is not None else None
+        if sub is not None and sub.follow_remote_limit and limit_kbps:
+            allowed = under_limit(limit_kbps)
+            self.max_bitrate = min(self.max_bitrate or allowed, allowed)
+            video, _ = split_bitrate(self.max_bitrate, _OUTPUT_AUDIO[self.output_audio][1])
+            self.max_height = height_for(video, self.output_height(), self.hdr_output)
+
+    def output_height(self) -> int:
+        return _canvas(self.max_height)[1]
+
+    def total_bitrate(self) -> int:
+        """Most the whole stream uses, in kbit/s."""
+        usual = total_bitrate(_video_bitrate(self.output_height(), self.hdr_output),
+                              _OUTPUT_AUDIO[self.output_audio][1])
+        return min(usual, self.max_bitrate or usual)
 
 
 class _Segment:
@@ -1041,6 +1081,7 @@ class _Segment:
                 output_audio=s.output_audio,
                 hdr_output=s.hdr_output,
                 output_aspect=s.output_aspect,
+                max_bitrate=s.max_bitrate,
             )
             logger.debug(
                 f"_Segment: starting ffmpeg for '{self.entry.title}' (id={self.entry.id}), "
@@ -1145,10 +1186,17 @@ def _close_subscriber(sub: "_Subscriber", reason: str) -> None:
 
 
 class _ChannelHub:
-    """The single ffmpeg pipeline for one channel, shared by all its viewers."""
+    """
+    The single ffmpeg pipeline for one channel, or for one of its sub-channels,
+    shared by all its viewers.
+    """
 
-    def __init__(self, channel_id: int):
+    def __init__(self, channel_id: int, sub_id: Optional[int] = None):
         self.channel_id = channel_id
+        self.sub_id = sub_id
+        self.key = (channel_id, sub_id)
+        self.label = f"{channel_id}/{sub_id}" if sub_id is not None else str(channel_id)
+        self._height: Optional[tuple] = None    # (height asked for, height in use)
         self.subscribers: set = set()
         self.task: Optional[asyncio.Task] = None
         self.alive = True
@@ -1167,7 +1215,7 @@ class _ChannelHub:
         if self.task is None or self.task.done():
             self.task = asyncio.create_task(self._produce())
         logger.info(
-            f"ChannelHub {self.channel_id}: viewer joined ({len(self.subscribers)} watching)"
+            f"ChannelHub {self.label}: viewer joined ({len(self.subscribers)} watching)"
         )
         return sub
 
@@ -1177,7 +1225,7 @@ class _ChannelHub:
         # stopped); otherwise the client went away on its own.
         reason = sub.end_reason or "client closed the connection"
         logger.info(
-            f"ChannelHub {self.channel_id}: viewer left after "
+            f"ChannelHub {self.label}: viewer left after "
             f"{time.monotonic() - sub.joined_at:.0f}s — {reason} "
             f"({len(self.subscribers)} watching)"
         )
@@ -1190,7 +1238,7 @@ class _ChannelHub:
         self._idle_handle = None
         if not self.subscribers and self.task and not self.task.done():
             logger.info(
-                f"ChannelHub {self.channel_id}: no viewers for {_HUB_IDLE_GRACE:.0f}s, stopping"
+                f"ChannelHub {self.label}: no viewers for {_HUB_IDLE_GRACE:.0f}s, stopping"
             )
             self.task.cancel()
 
@@ -1203,7 +1251,7 @@ class _ChannelHub:
                 # Dropping chunks would break packet alignment, so a viewer
                 # that can't keep up is disconnected (it can simply reconnect).
                 logger.warning(
-                    f"ChannelHub {self.channel_id}: dropping a viewer that fell too far behind "
+                    f"ChannelHub {self.label}: dropping a viewer that fell too far behind "
                     f"({_SUBSCRIBER_QUEUE_CHUNKS} chunks, ~{_SUBSCRIBER_QUEUE_CHUNKS * _TS_CHUNK // 1_000_000} MB, "
                     f"unread — client stalled or paused)"
                 )
@@ -1248,9 +1296,48 @@ class _ChannelHub:
 
             result = await session.execute(select(Channel).where(Channel.id == self.channel_id))
             channel = result.scalar_one_or_none()
-            if channel is None:
+            sub = await session.get(SubChannel, self.sub_id) if self.sub_id is not None else None
+            if channel is None or (self.sub_id is not None and sub is None):
                 raise _ChannelGone()
-            return entry, offset_seconds, _TranscodeSettings(channel)
+        # The session is closed by now: asking the media server can take a while.
+        return entry, offset_seconds, await self._settings(channel, sub)
+
+    async def _settings(self, channel: Channel, sub: Optional[SubChannel]) -> _TranscodeSettings:
+        if sub is None or not sub.follow_remote_limit:
+            self._height = None
+            return _TranscodeSettings(channel, sub)
+        s = _TranscodeSettings(channel, sub, await self._remote_limit(sub))
+        # Players stop when the picture size changes, so a new limit only
+        # changes the bitrate until this pipeline is started again.
+        asked = _TranscodeSettings(channel, sub).output_height()
+        if self._height is None or self._height[0] != asked:
+            self._height = (asked, s.max_height)
+        s.max_height = self._height[1]
+        logger.info(
+            f"ChannelHub {self.label}: following the remote limit with "
+            f"{s.total_bitrate()} kbit/s at {s.output_height()}p"
+        )
+        return s
+
+    async def _remote_limit(self, sub: SubChannel) -> Optional[int]:
+        """The limit to follow, or the last known one if it can't be read."""
+        try:
+            limit = (await get_remote_limits()).limit_for(sub.follow_user_id)
+        except Exception as exc:
+            logger.warning(
+                f"ChannelHub {self.label}: could not read the media server's remote limit "
+                f"({exc!r}), using the last known one ({sub.last_limit_kbps})"
+            )
+            return sub.last_limit_kbps
+        if limit != sub.last_limit_kbps:
+            try:
+                async with AsyncSessionLocal() as session:
+                    await session.execute(
+                        update(SubChannel).where(SubChannel.id == sub.id).values(last_limit_kbps=limit))
+                    await session.commit()
+            except Exception as exc:
+                logger.warning(f"ChannelHub {self.label}: could not save the remote limit: {exc}")
+        return limit
 
     async def _prepare(self, entry, offset_seconds):
         """
@@ -1263,7 +1350,7 @@ class _ChannelHub:
             source = await _resolve_source(entry, self.channel_id)
         except Exception as exc:
             logger.error(
-                f"ChannelHub {self.channel_id}: could not resolve source for entry "
+                f"ChannelHub {self.label}: could not resolve source for entry "
                 f"{entry.id} '{entry.title}': {exc}",
                 exc_info=True,
             )
@@ -1273,7 +1360,7 @@ class _ChannelHub:
         )
         if _has_bad_color_tag(video_info):
             logger.warning(
-                f"ChannelHub {self.channel_id}: '{entry.title}' has a wrong colour tag "
+                f"ChannelHub {self.label}: '{entry.title}' has a wrong colour tag "
                 f"(color_space=gbr on {video_info.get('pix_fmt')} video), correcting it "
                 f"for this stream. File: {entry.file_path or entry.media_item_id}"
             )
@@ -1314,19 +1401,19 @@ class _ChannelHub:
         ts_offset = 0.0
         gap_logged = False
         failed_in_a_row = 0
-        logger.info(f"ChannelHub {self.channel_id}: pipeline started")
+        logger.info(f"ChannelHub {self.label}: pipeline started")
         try:
             while True:
                 if cur is None:
                     try:
                         plan = await self._plan_next(previous_entry)
                     except _ChannelGone:
-                        logger.warning(f"ChannelHub {self.channel_id}: channel deleted, stopping")
+                        logger.warning(f"ChannelHub {self.label}: channel deleted, stopping")
                         return
                     if plan is None:
                         if not gap_logged:
                             logger.warning(
-                                f"ChannelHub {self.channel_id}: nothing scheduled after the "
+                                f"ChannelHub {self.label}: nothing scheduled after the "
                                 f"last entry (schedule needs extending); polling every "
                                 f"{_GAP_POLL_INTERVAL}s"
                             )
@@ -1346,7 +1433,7 @@ class _ChannelHub:
 
                 self.current_title = cur.entry.title
                 logger.info(
-                    f"ChannelHub {self.channel_id}: now playing '{cur.entry.title}' "
+                    f"ChannelHub {self.label}: now playing '{cur.entry.title}' "
                     f"(id={cur.entry.id}, offset={cur.offset_seconds}s)"
                 )
 
@@ -1379,7 +1466,7 @@ class _ChannelHub:
                     # Something is wrong with more than one file (e.g. the GPU).
                     # Carrying on would race through the whole schedule.
                     logger.error(
-                        f"ChannelHub {self.channel_id}: {failed_in_a_row} entries in a row "
+                        f"ChannelHub {self.label}: {failed_in_a_row} entries in a row "
                         f"produced no video, stopping the channel"
                     )
                     return
@@ -1393,7 +1480,7 @@ class _ChannelHub:
                         raise
                     except Exception as exc:
                         logger.error(
-                            f"ChannelHub {self.channel_id}: preparing the next entry failed: {exc}",
+                            f"ChannelHub {self.label}: preparing the next entry failed: {exc}",
                             exc_info=True,
                         )
                         cur = None
@@ -1402,11 +1489,11 @@ class _ChannelHub:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            logger.error(f"ChannelHub {self.channel_id}: pipeline crashed: {exc}", exc_info=True)
+            logger.error(f"ChannelHub {self.label}: pipeline crashed: {exc}", exc_info=True)
         finally:
             self.alive = False
-            if _hubs.get(self.channel_id) is self:
-                del _hubs[self.channel_id]
+            if _hubs.get(self.key) is self:
+                del _hubs[self.key]
             if next_task is not None:
                 if not next_task.done():
                     next_task.cancel()
@@ -1425,7 +1512,7 @@ class _ChannelHub:
             self.subscribers.clear()
             if self._idle_handle is not None:
                 self._idle_handle.cancel()
-            logger.info(f"ChannelHub {self.channel_id}: pipeline stopped")
+            logger.info(f"ChannelHub {self.label}: pipeline stopped")
 
 
 async def _subscriber_stream(hub: _ChannelHub, sub: _Subscriber):
@@ -1456,16 +1543,19 @@ async def shutdown_streams() -> None:
             pass
 
 
-async def stream_channel(channel_id: int, db: AsyncSession) -> StreamingResponse:
+async def stream_channel(
+    channel_id: int, db: AsyncSession, sub_id: Optional[int] = None
+) -> StreamingResponse:
     """
-    Attach the caller to a channel's live stream, starting the channel's
+    Attach the caller to the live stream of a channel (or its sub-channel sub_id), starting the channel's
     ffmpeg pipeline if nobody is watching it yet. A second (third, ...) viewer
     joins the existing pipeline at its current position rather than starting
     another encode.
     """
-    logger.info(f"stream_channel: channel_id={channel_id}")
+    logger.info(f"stream_channel: channel_id={channel_id}, sub_id={sub_id}")
 
-    hub = _hubs.get(channel_id)
+    key = (channel_id, sub_id)
+    hub = _hubs.get(key)
     title = hub.current_title if hub and hub.alive else None
     offset_header = "live"
 
@@ -1485,10 +1575,10 @@ async def stream_channel(channel_id: int, db: AsyncSession) -> StreamingResponse
         offset_header = str(max(0, int((now - entry.start_time).total_seconds())))
 
         # Re-check: another request may have created the hub while we awaited.
-        hub = _hubs.get(channel_id)
+        hub = _hubs.get(key)
         if hub is None or not hub.alive:
-            hub = _ChannelHub(channel_id)
-            _hubs[channel_id] = hub
+            hub = _ChannelHub(channel_id, sub_id)
+            _hubs[key] = hub
 
     sub = hub.subscribe()
     return StreamingResponse(

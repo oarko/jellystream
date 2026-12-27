@@ -26,6 +26,7 @@ _TARGET_SECONDS = 4         # no piece is longer; must never change
 _IDLE_SECONDS = 30          # HLS viewers don't disconnect, they just stop asking
 _START_TIMEOUT = 25
 _CUE_TIMEOUT = 2
+_CUES_AHEAD = 4.1           # list captions this many seconds (two pieces) before they show
 
 _sessions: dict = {}
 
@@ -117,16 +118,18 @@ class HlsSession:
         clocks = [(ts_difference(c.timestamp, piece.start) / CLOCK, c) for c in self.hub.clocks]
         for i, (begins, clock) in enumerate(clocks):
             ends = clocks[i + 1][0] if i + 1 < len(clocks) else float("inf")
-            show_from, show_to = max(0.0, begins), min(piece.duration, ends)
+            # VLC opens a piece's captions only as it starts playing it, and drops
+            # what comes too late. So each caption is also listed in the two pieces
+            # before, and until it ends: some players forget the earlier pieces.
+            show_from, show_to = max(0.0, begins), min(piece.duration + _CUES_AHEAD, ends)
             if clock.captions is None or clock.captions.track is None or show_from >= show_to:
                 continue
             shift = clock.position - begins         # program time at the start of this piece
             track = clock.captions.track
             await track.wait(shift + show_to, _CUE_TIMEOUT)
             for start, end, text in track.cues(shift + show_from, shift + show_to):
+                # Always the same times and text, or players would show it twice.
                 start, end = max(start - shift, begins), min(end - shift, ends)
-                if start < show_from:
-                    continue        # it was in the piece before: VLC would show it twice
                 at = (piece.start + round(start * CLOCK)) % WRAP / CLOCK
                 out += [f"{_vtt_time(at)} --> {_vtt_time(at + end - start)}", text, ""]
         return "\n".join(out) + "\n"

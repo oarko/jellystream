@@ -927,7 +927,8 @@ on elements it may have already destroyed).
   (`continues_at`). Image subtitles use `overlay` with `fps=8`: ffmpeg repeats the image for every frame, which halved the speed
 - **HLS**: `HlsSession` is one more viewer of the hub and cuts its MPEG-TS at keyframes, so there's no second encode.
   `_ChannelHub.clocks` says which program time a timestamp is. Caption times *are* the video's timestamps, as
-  ffmpeg-based players ignore `X-TIMESTAMP-MAP`. Each caption is listed only in the piece it starts in, or VLC shows it twice.
+  ffmpeg-based players ignore `X-TIMESTAMP-MAP`. Each caption is listed from two pieces before it shows until it ends, as VLC
+  drops captions that arrive just in time.
   VLC misses captions for the first seconds after tuning in, also with HLS made by ffmpeg
 - The master playlist needs full addresses: for external players Jellyfin passes its text on from its own address. The HLS
   address works with every `captions` setting, as media servers remember it

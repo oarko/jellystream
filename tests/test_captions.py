@@ -368,3 +368,21 @@ async def test_caption_settings(api):
     await api.put("/api/channels/1", json={"caption_language": ""})
     channel = (await api.get("/api/channels/1")).json()
     assert (channel["captions"], channel["caption_language"]) == ("burned", None)
+
+
+@pytest.mark.asyncio
+async def test_captions_are_listed_ahead_and_until_they_end():
+    """VLC drops captions it only gets as they start."""
+    class Track:
+        async def wait(self, *a): pass
+        def cues(self, start, end):
+            return [c for c in [(7.0, 9.5, "Hi"), (30.0, 31.0, "Next program")] if c[0] < end and c[1] > start]
+
+    session = object.__new__(hls.HlsSession)
+    session.pieces = [(n, hls.Piece(n * 2 * CLOCK, 2.0, b"")) for n in range(12)]
+    clock = stream_proxy._Clock(0, 0, Captions(track=Track()))
+    session.hub = type("Hub", (), {"clocks": [clock, stream_proxy._Clock(20 * CLOCK, 0, None)]})()
+    listed = {n: await session.captions(n) for n in range(12)}
+    assert [n for n, text in listed.items() if "Hi" in text] == [1, 2, 3, 4]
+    assert all("00:00:07.000 --> 00:00:09.500" in listed[n] for n in (1, 2, 3, 4))
+    assert not any("Next program" in text for text in listed.values())

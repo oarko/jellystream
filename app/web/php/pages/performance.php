@@ -25,6 +25,12 @@ require_once '../config/config.php';
         .group td { background: #2a2a2a; font-weight: bold; }
         .enough { color: #81c784; font-weight: bold; }
         .short { color: #999; font-weight: bold; }
+        #calc input { width: 70px; }
+        .room { color: #81c784; font-size: 13px; margin-left: 8px; white-space: nowrap; }
+        .room.none { color: #999; }
+        #calc-gpus label { display: flex; align-items: center; gap: 6px; margin: 0; cursor: pointer; }
+        #calc-gpus input { width: auto; }
+        .use { display: inline-block; margin-right: 18px; }
         .testing { padding: 18px 0; color: #90caf9; font-size: 18px; font-weight: bold; letter-spacing: 1px; }
         .need { display: flex; align-items: center; gap: 10px; margin-bottom: 14px; font-size: 14px; }
         .need input { width: 80px; }
@@ -79,6 +85,20 @@ require_once '../config/config.php';
         </div>
 
         <div class="card">
+            <h2>Channel Calculator</h2>
+            <div class="hint" style="margin-bottom:12px;">
+                Enter the channels you want running at the same time. Next to each you'll see how many
+                more of that kind would still fit: "room for 3" 1080p <em>or</em> "room for 5" 720p, not both.
+                It's more careful than the tables below: it plans for up to 70% of the CPU and 80% of each GPU,
+                because a mix of streams runs less smoothly than copies of the same one.
+            </div>
+            <div id="calc-gpus" class="need"></div>
+            <div class="scroll" id="calc"></div>
+            <button class="btn btn-secondary" id="calc-clear" onclick="clearCalc()">Clear</button>
+            <div id="calc-plan" style="margin-top:14px;"></div>
+        </div>
+
+        <div class="card">
             <h2>What Do I Need?</h2>
             <div class="need">
                 <label for="need" style="margin:0;">Highlight setups that manage at least this many channels</label>
@@ -103,10 +123,11 @@ require_once '../config/config.php';
     </div>
 </div>
 
+<script src="/static/js/capacity.js?v=<?php echo filemtime(__DIR__ . '/../static/js/capacity.js'); ?>"></script>
 <script>
 const API = '<?php echo getClientApiBaseUrl(); ?>/system';
 const $ = id => document.getElementById(id);
-let timer = null, report = null, running = false;
+let timer = null, report = null, running = false, freeMemory = null;
 
 function esc(s) {
     return String(s ?? '')
@@ -144,6 +165,8 @@ function showHardware(hw) {
 async function loadHardware() {
     try {
         const hw = await api('GET', '/hardware');
+        freeMemory = hw.free_memory_mb;
+        showCalc();
         if (!report) showHardware(hw);      // a report's own list also says what worked
     } catch (e) {
         $('hardware').textContent = 'Could not read the hardware: ' + e.message;
@@ -270,6 +293,75 @@ function setupsHtml() {
         ).join('') + '</tbody></table>';
 }
 
+// ── Calculator ──────────────────────────────────────────────────────────────
+let calcFor = null;     // the report the calculator's fields were built for
+
+const gpuName = device => find(report.encoders.concat(report.decoders).filter(d => d.device === device)
+    .map(d => ({ ...d, id: device })), device).label.split(' — ')[0];
+
+function showCalc() {
+    if (!report?.encoders || (!running && !report.results.length)) return;
+    $('calc-clear').hidden = running;
+    if (running) {
+        $('calc').innerHTML = '<div class="testing">TESTING…</div>';
+        $('calc-gpus').innerHTML = $('calc-plan').innerHTML = '';
+        calcFor = null;
+        return;
+    }
+    if (calcFor !== report.started_at) {
+        calcFor = report.started_at;
+        const gpus = new CapacityPlanner(report, null).gpus;
+        $('calc-gpus').innerHTML = gpus.length ? '<span>GPUs it may use:</span>' + gpus.map(g =>
+            `<label><input type="checkbox" value="${esc(g)}" checked onchange="updateCalc()">${esc(gpuName(g))} <span class="detail">${esc(g)}</span></label>`).join('') : '';
+        $('calc').innerHTML = grid(rows => {
+            const key = CapacityPlanner.key(rows[0].output, rows[0].source);
+            return `<input type="number" min="0" max="50" value="0" data-key="${esc(key)}" oninput="updateCalc()"
+                aria-label="Channels wanted"><span class="room" data-room="${esc(key)}"></span>`;
+        });
+    }
+    updateCalc();
+}
+
+function clearCalc() {
+    document.querySelectorAll('#calc input').forEach(i => { i.value = 0; });
+    updateCalc();
+}
+
+function updateCalc() {
+    const planner = new CapacityPlanner(report, freeMemory);
+    const gpus = [...document.querySelectorAll('#calc-gpus input:checked')].map(i => i.value);
+    const wanted = {};
+    document.querySelectorAll('#calc input').forEach(i => {
+        const n = Math.min(50, Math.max(0, parseInt(i.value, 10) || 0));
+        if (n) wanted[i.dataset.key] = n;
+    });
+    const plan = planner.plan(wanted, gpus);
+    document.querySelectorAll('#calc [data-room]').forEach(el => {
+        const room = plan ? planner.room(wanted, el.dataset.room, gpus) : 0;
+        el.textContent = !plan ? '' : room ? `room for ${room}${Object.keys(wanted).length ? ' more' : ''}` : 'no room';
+        el.className = 'room' + (room ? '' : ' none');
+    });
+    if (!Object.keys(wanted).length) { $('calc-plan').innerHTML = ''; return; }
+    if (!plan) {
+        $('calc-plan').innerHTML = '<div class="count none">That\'s too much for this machine</div><div class="detail">Try fewer channels, a lower resolution, or allow another GPU.</div>';
+        return;
+    }
+    const percent = v => Math.round(v * 100) + '%';
+    const uses = [['CPU', plan.use.cpu], ...planner.gpus.filter(g => plan.use[g]).map(g => [gpuName(g), plan.use[g]])];
+    const unused = planner.gpus.filter(g => !plan.use[g]).map(gpuName);
+    $('calc-plan').innerHTML = `<div class="count">That fits</div>
+        <table><thead><tr><th>Channels</th><th>Encode on</th><th>Decode on</th></tr></thead><tbody>` +
+        plan.channels.map(c => {
+            const s = setup(c.result, true);
+            return `<tr><td>${c.count} × ${esc(find(report.outputs, c.result.output).label)}
+                <span class="detail">playing a ${esc(find(report.sources, c.result.source).label)}</span></td>
+                <td>${esc(s.enc)}</td><td>${esc(s.dec)}</td></tr>`;
+        }).join('') + `</tbody></table>
+        <div class="detail" style="margin-top:10px;">${uses.map(([n, v]) => `<span class="use">${esc(n)}: up to ${percent(v)} used</span>`).join('')}
+        ${unused.length ? `<span class="use">Left free: ${unused.map(esc).join(', ')}</span>` : ''}
+        <br>This is one way to do it, using as few GPUs as possible.</div>`;
+}
+
 const LIMITS = { cpu: 'the CPU', gpu: 'the GPU', memory: 'free memory', encoder: 'the GPU\'s stream limit' };
 
 function allCell(r) {
@@ -309,6 +401,7 @@ function showReport() {
     const testing = '<div class="testing">TESTING…</div>';
     $('best').innerHTML = running ? testing : grid(bestCell);
     $('enough').innerHTML = running ? testing : setupsHtml();
+    showCalc();
     const open = new Set([...document.querySelectorAll('#all details[open]')].map(d => d.dataset.id));
     $('all').innerHTML = allHtml();
     document.querySelectorAll('#all details').forEach(d => { d.open = open.has(d.dataset.id); });

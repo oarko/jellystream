@@ -58,6 +58,8 @@ drive automatic schedule generation.
     "schedule_type": "genre_auto",
     "schedule_generated_through": "2026-03-01T02:00:00",
     "transcode_max_height": 1080,
+    "normalize_output": false,
+    "output_fps": "24000/1001",
     "transcode_preset": "veryfast",
     "hwaccel": "none",
     "hwaccel_device": null,
@@ -144,6 +146,8 @@ their defaults):
 ```json
 {
   "transcode_max_height": 1080,
+  "normalize_output": false,
+  "output_fps": "24000/1001",
   "transcode_preset": "veryfast",
   "hwaccel": "none",
   "hwaccel_device": null,
@@ -158,7 +162,10 @@ their defaults):
 }
 ```
 
-`transcode_max_height`: `0` or `null` = no downscale. `transcode_preset`: one of `ultrafast`,
+`transcode_max_height`: `0` or `null` = no downscale. `normalize_output`: convert every entry to
+one fixed format (16:9 canvas of `transcode_max_height`, or 1080 if unset; 8-bit bt709; 48 kHz
+stereo) so the stream never changes format between entries. `output_fps`: frame rate used when
+`normalize_output` is on — `"24000/1001"` | `"25"` | `"30000/1001"` | `"60000/1001"`. `transcode_preset`: one of `ultrafast`,
 `superfast`, `veryfast`, `faster`, `fast`, `medium` (ignored by the `vaapi` hwaccel path).
 `hwaccel`: `"none"` | `"vaapi"` | `"qsv"` | `"nvenc"`. `bug_position`: `"top-left"` |
 `"top-right"` | `"bottom-left"` | `"bottom-right"` | `"center"`. `bug_interval_seconds`: `0`

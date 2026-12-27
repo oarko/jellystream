@@ -24,11 +24,20 @@ router = APIRouter()
 # so an invalid value never reaches ffmpeg command construction downstream.
 VALID_PRESETS = {"ultrafast", "superfast", "veryfast", "faster", "fast", "medium"}
 VALID_HWACCEL = {"none", "vaapi", "qsv", "nvenc"}
+# Kept in sync with app/services/stream_proxy.py _VALID_OUTPUT_FPS.
+VALID_OUTPUT_FPS = {"24000/1001", "25", "30000/1001", "60000/1001"}
 # Kept in sync with app/services/stream_proxy.py _BUG_POSITION_EXPR.
 VALID_BUG_POSITIONS = {"top-left", "top-right", "bottom-left", "bottom-right", "center"}
 
 
-def _validate_transcode_settings(preset: str = None, hwaccel: str = None) -> None:
+def _validate_transcode_settings(
+    preset: str = None, hwaccel: str = None, output_fps: str = None
+) -> None:
+    if output_fps is not None and output_fps not in VALID_OUTPUT_FPS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid output_fps '{output_fps}'. Must be one of: {sorted(VALID_OUTPUT_FPS)}",
+        )
     if preset is not None and preset not in VALID_PRESETS:
         raise HTTPException(
             status_code=400,
@@ -78,6 +87,8 @@ def _channel_to_dict(channel: Channel) -> dict:
         "schedule_generated_through": channel.schedule_generated_through,
         "transcode_max_height": channel.transcode_max_height,
         "transcode_preset": channel.transcode_preset,
+        "normalize_output": channel.normalize_output,
+        "output_fps": channel.output_fps,
         "hwaccel": channel.hwaccel,
         "hwaccel_device": channel.hwaccel_device,
         "bug_image_path": channel.bug_image_path,
@@ -184,7 +195,7 @@ async def create_channel(data: CreateChannelRequest, db: AsyncSession = Depends(
         f"schedule_type={data.schedule_type}, hwaccel={data.hwaccel}"
     )
 
-    _validate_transcode_settings(data.transcode_preset, data.hwaccel)
+    _validate_transcode_settings(data.transcode_preset, data.hwaccel, data.output_fps)
     _validate_bug_settings(
         data.bug_position, data.bug_interval_seconds,
         data.bug_duration_seconds, data.bug_scale_percent,
@@ -199,6 +210,8 @@ async def create_channel(data: CreateChannelRequest, db: AsyncSession = Depends(
         schedule_type=data.schedule_type,
         transcode_max_height=(data.transcode_max_height or None),
         transcode_preset=data.transcode_preset,
+        normalize_output=data.normalize_output,
+        output_fps=data.output_fps,
         hwaccel=data.hwaccel,
         hwaccel_device=(data.hwaccel_device or None),
         bug_enabled=data.bug_enabled,
@@ -284,7 +297,7 @@ async def update_channel(
         logger.warning(f"update_channel: channel {channel_id} not found")
         raise HTTPException(status_code=404, detail="Channel not found")
 
-    _validate_transcode_settings(data.transcode_preset, data.hwaccel)
+    _validate_transcode_settings(data.transcode_preset, data.hwaccel, data.output_fps)
     _validate_bug_settings(
         data.bug_position, data.bug_interval_seconds,
         data.bug_duration_seconds, data.bug_scale_percent,
@@ -311,6 +324,10 @@ async def update_channel(
         channel.transcode_max_height = data.transcode_max_height or None
     if data.transcode_preset is not None:
         channel.transcode_preset = data.transcode_preset
+    if data.normalize_output is not None:
+        channel.normalize_output = data.normalize_output
+    if data.output_fps is not None:
+        channel.output_fps = data.output_fps
     if data.hwaccel is not None:
         channel.hwaccel = data.hwaccel
     if data.hwaccel_device is not None:

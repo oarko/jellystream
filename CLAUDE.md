@@ -131,6 +131,8 @@ jellystream/
 - schedule_generated_through: DateTime nullable
 - transcode_max_height: Integer nullable default=1080  # NULL/0 = no downscale
 - transcode_preset: String(20) default="veryfast"
+- normalize_output: Boolean default=False  # one fixed output format for every entry
+- output_fps: String(20) default="24000/1001"  # used when normalize_output is on
 - hwaccel: String(20) default="none"  # "none" | "vaapi" | "qsv" | "nvenc"
 - hwaccel_device: String(255) nullable  # e.g. "/dev/dri/renderD128"
 - bug_image_path: String(500) nullable  # uploaded on-screen graphic image
@@ -327,6 +329,8 @@ class CreateChannelRequest(BaseModel):
     genre_filters: Optional[List[GenreFilterConfig]] = None
     collection_sources: Optional[List[CollectionSourceConfig]] = None
     transcode_max_height: Optional[int] = 1080
+    normalize_output: bool = False
+    output_fps: str = "24000/1001"      # | "25" | "30000/1001" | "60000/1001"
     transcode_preset: str = "veryfast"
     hwaccel: str = "none"
     hwaccel_device: Optional[str] = None
@@ -347,6 +351,7 @@ class UpdateChannelRequest(BaseModel):
     name, description, channel_number, enabled, channel_type, schedule_type
     libraries, genre_filters, collection_sources: Optional[...] = None
     transcode_max_height, transcode_preset, hwaccel, hwaccel_device: Optional[...] = None
+    normalize_output, output_fps: Optional[...] = None
     bug_enabled, bug_position, bug_interval_seconds, bug_duration_seconds: Optional[...] = None
     bug_scale_percent, bug_max_height_percent, bug_opacity_percent: Optional[...] = None
     logo_use_bug_image: Optional[bool] = None
@@ -772,7 +777,23 @@ on elements it may have already destroyed).
   remove, all wired to the endpoints above) and two new fields in "On-Screen Graphic" (Max
   Height %, Opacity %)
 
+### ✅ Phase 2.8 — Colour Tag Check + Fixed Output Format (complete)
+- **Colour tag check** (always on): `_probe_media()` reads the source's `pix_fmt`/`color_space`;
+  YUV pixels tagged `gbr` are contradictory (seen on South Park files) and play back green in
+  clients that honour the tag. `_color_tag_filter()` relabels them with `setparams` (bt709 for
+  HD, smpte170m for SD) and the file path is logged as a WARNING. Correct tags are left alone
+- **Fixed output format** (`normalize_output`, per channel, default off): converts every entry to
+  one 16:9 canvas (`transcode_max_height`, or 1080 if unset), constant `output_fps`, 8-bit bt709
+  and 48 kHz stereo. Meant for clients that disconnect when resolution/bit depth/frame rate
+  changes between entries. Letterboxes, never stretches (`dar` handles anamorphic sources)
+- Unlabelled sources are given a colour matrix before the bt709 conversion — `scale` assumes
+  bt601 for unlabelled input, which would shift the colours of HD files
+- **No HDR tone mapping yet**: HDR sources on a normalized channel look washed out
+- `_ContinuityFixer` (always on) renumbers MPEG-TS continuity counters in `_broadcast()`, since
+  each entry's ffmpeg restarts them at 0, which clients see as packet loss at every boundary
+
 ### 🚧 Planned (Phase 3+)
+- HDR → SDR tone mapping for normalized channels
 - Channel dashboard with "now playing" and "up next"
 - Episode/movie deselection per channel
 - Filler content: commercials, bumpers, static image, next-show-immediate

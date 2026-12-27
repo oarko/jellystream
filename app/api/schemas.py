@@ -38,6 +38,8 @@ class CreateChannelRequest(BaseModel):
     collection_sources: Optional[List[CollectionSourceConfig]] = None
     # Transcode settings — see app/models/channel.py for field semantics
     transcode_max_height: Optional[int] = 1080
+    normalize_output: bool = False      # convert every entry to one fixed output format
+    output_fps: str = "24000/1001"      # frame rate used when normalize_output is on
     transcode_preset: str = "veryfast"
     hwaccel: str = "none"               # "none" | "vaapi" | "qsv" | "nvenc"
     hwaccel_device: Optional[str] = None
@@ -74,6 +76,8 @@ class UpdateChannelRequest(BaseModel):
     # already means "no downscale", None here means "don't touch this field" —
     # to explicitly clear an existing cap back to "no limit", send 0.
     transcode_max_height: Optional[int] = None
+    normalize_output: Optional[bool] = None
+    output_fps: Optional[str] = None
     transcode_preset: Optional[str] = None
     hwaccel: Optional[str] = None
     hwaccel_device: Optional[str] = None

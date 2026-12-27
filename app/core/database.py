@@ -83,6 +83,8 @@ async def init_db():
         "ALTER TABLE channels ADD COLUMN bug_opacity_percent INTEGER DEFAULT 100",
         "ALTER TABLE channels ADD COLUMN logo_image_path VARCHAR(500)",
         "ALTER TABLE channels ADD COLUMN logo_use_bug_image BOOLEAN DEFAULT 0",
+        "ALTER TABLE channels ADD COLUMN normalize_output BOOLEAN DEFAULT 0",
+        "ALTER TABLE channels ADD COLUMN output_fps VARCHAR(20) DEFAULT '24000/1001'",
     ]
     for stmt in _migrations:
         try:

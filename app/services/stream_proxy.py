@@ -71,6 +71,87 @@ _BUG_POSITION_EXPR = {
 }
 
 
+# Frame rate used by normalized channels when none (or an invalid one) is set.
+# Kept in sync with app/api/channels.py VALID_OUTPUT_FPS.
+_DEFAULT_OUTPUT_FPS = "24000/1001"
+_VALID_OUTPUT_FPS = {"24000/1001", "25", "30000/1001", "60000/1001"}
+# Canvas height for a normalized channel with no transcode_max_height.
+_DEFAULT_CANVAS_HEIGHT = 1080
+
+_HDR_TRANSFERS = {"smpte2084", "arib-std-b67"}
+_UNSET_COLOR = {None, "", "unknown", "unspecified", "reserved"}
+
+
+def _has_bad_color_tag(video_info: Optional[dict]) -> bool:
+    """
+    True if a file's pixels are YUV but its colour matrix claims RGB ("gbr").
+
+    The two contradict each other (genuine RGB video probes as gbrp etc.), so
+    the tag must be wrong. Players that honour it show a green picture.
+    """
+    info = video_info or {}
+    return info.get("color_space") == "gbr" and (info.get("pix_fmt") or "").startswith(
+        ("yuv", "nv", "p010")
+    )
+
+
+def _color_tag_filter(video_info: Optional[dict], fill_missing: bool = False) -> Optional[str]:
+    """
+    Return a setparams filter correcting the input's colour tags, or None if
+    they should be left alone. Only relabels frames; pixels are untouched.
+
+    fill_missing: also label files with no colour matrix at all. Needed before
+        converting to bt709, because the scale filter assumes bt601 for
+        unlabelled input, which would shift the colours of HD files.
+    """
+    if not video_info:
+        return None
+    missing = video_info.get("color_space") in _UNSET_COLOR
+    if not (_has_bad_color_tag(video_info) or (fill_missing and missing)):
+        return None
+
+    if video_info.get("color_transfer") in _HDR_TRANSFERS:
+        matrix, primaries, transfer = "bt2020nc", "bt2020", None
+    elif (video_info.get("height") or 0) >= 720:
+        matrix, primaries, transfer = "bt709", "bt709", "bt709"
+    else:
+        matrix, primaries, transfer = "smpte170m", "smpte170m", "smpte170m"
+
+    parts = [f"colorspace={matrix}"]
+    if video_info.get("color_primaries") in _UNSET_COLOR:
+        parts.append(f"color_primaries={primaries}")
+    if transfer and video_info.get("color_transfer") in _UNSET_COLOR:
+        parts.append(f"color_trc={transfer}")
+    return "setparams=" + ":".join(parts)
+
+
+def _normalize_filters(max_height: Optional[int], fps: str, color_known: bool) -> list:
+    """
+    Filters that turn any input into one fixed output format: a 16:9 canvas
+    (letterboxed/pillarboxed, never stretched), constant frame rate, 8-bit
+    4:2:0, bt709.
+    """
+    height = max_height if max_height and max_height > 0 else _DEFAULT_CANVAS_HEIGHT
+    height -= height % 2
+    width = round(height * 16 / 9 / 2) * 2
+    # dar accounts for non-square pixels, so anamorphic sources keep the
+    # shape they are meant to be displayed in.
+    scale = (
+        f"scale=w=trunc(min({width}\\,{height}*dar)/2)*2"
+        f":h=trunc(min({height}\\,{width}/dar)/2)*2"
+    )
+    if color_known:
+        scale += ":out_color_matrix=bt709:out_range=tv"
+    return [
+        f"fps={fps}",
+        scale,
+        f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2",
+        "setsar=1",
+        "format=yuv420p",
+        "setparams=range=tv:colorspace=bt709:color_primaries=bt709:color_trc=bt709",
+    ]
+
+
 def _get_client() -> JellyfinClient:
     return JellyfinClient(
         base_url=settings.JELLYFIN_URL,
@@ -238,6 +319,9 @@ def _build_ffmpeg_cmd(
     bug_scale_percent: int = 12,
     bug_max_height_percent: int = 30,
     bug_opacity_percent: int = 100,
+    video_info: Optional[dict] = None,
+    normalize_output: bool = False,
+    output_fps: str = _DEFAULT_OUTPUT_FPS,
 ) -> list:
     """
     Build the ffmpeg command for one schedule entry.
@@ -307,6 +391,14 @@ def _build_ffmpeg_cmd(
         colorchannelmixer), so a PNG with partial transparency still gets
         proportionally more transparent instead of having its own alpha
         overridden outright.
+    video_info: the source's video stream as reported by _probe_media, used
+        to correct an impossible colour tag (see _has_bad_color_tag). None =
+        unknown, no correction.
+    normalize_output: convert every entry to the same frame size, frame rate,
+        bit depth, colour and audio format, so clients never see the stream
+        change format between entries. max_height becomes the exact output
+        height (1080 if unset) instead of an upper limit.
+    output_fps: constant frame rate used when normalize_output is set.
     """
     # When any -map is present ffmpeg disables automatic stream selection, so
     # we must map both video and audio explicitly.  If ffprobe identified a
@@ -375,13 +467,26 @@ def _build_ffmpeg_cmd(
     scale_expr = f"scale=-2:min({max_height}\\,ih)" if scale_needed else None
     # Bug compositing needs system-memory frames even when scaling alone
     # wouldn't have required the hwdownload/hwupload round-trip.
-    need_sw_frames = bool(scale_expr or bug_active)
+    sw_filters: list = []
+    color_fix = _color_tag_filter(video_info, fill_missing=normalize_output)
+    if color_fix:
+        sw_filters.append(color_fix)
+    if normalize_output:
+        if output_fps not in _VALID_OUTPUT_FPS:
+            logger.warning(
+                f"_build_ffmpeg_cmd: unrecognized output_fps {output_fps!r}, "
+                f"using {_DEFAULT_OUTPUT_FPS}"
+            )
+            output_fps = _DEFAULT_OUTPUT_FPS
+        sw_filters += _normalize_filters(max_height, output_fps, color_known=bool(video_info))
+    elif scale_expr:
+        sw_filters.append(scale_expr)
+    need_sw_frames = bool(sw_filters or bug_active)
     pre_parts: list = []
     post_parts: list = []
 
     if hwaccel == "none":
-        if scale_expr:
-            pre_parts = [scale_expr]
+        pre_parts = list(sw_filters)
     elif hw_decode:
         # Frames are already GPU-resident from decode. Only round-trip
         # through system memory if something needs it (scaling and/or the
@@ -392,17 +497,14 @@ def _build_ffmpeg_cmd(
         # If nothing needs system-memory frames, skip filtering entirely and
         # stay fully GPU-resident end to end.
         if need_sw_frames:
-            pre_parts = ["hwdownload", "format=nv12"]
-            if scale_expr:
-                pre_parts.append(scale_expr)
+            pre_parts = ["hwdownload", "format=nv12", *sw_filters]
             post_parts = ["format=nv12", upload_filter]
     else:
         # Software decode (hw_decode=False): frames start in system memory,
         # so just scale (if needed) then upload once for the encoder — the
         # bug, if active, composites directly onto these same frames with no
         # extra round-trip needed.
-        if scale_expr:
-            pre_parts.append(scale_expr)
+        pre_parts = list(sw_filters)
         post_parts = ["format=nv12", upload_filter]
 
     if not bug_active:
@@ -491,6 +593,8 @@ def _build_ffmpeg_cmd(
         "-b:a", "192k",
         "-ac", "2",                    # downmix to stereo
     ]
+    if normalize_output:
+        cmd += ["-ar", "48000"]
     if output_ts_offset > 0:
         cmd += ["-output_ts_offset", f"{output_ts_offset:.3f}"]
     cmd += [
@@ -542,13 +646,22 @@ async def _drain_stderr(process, tail: bytearray, max_tail: int = 4000) -> None:
         pass
 
 
-async def _probe_duration(source: str) -> Optional[float]:
-    """Return the container duration in seconds via ffprobe, or None."""
+async def _probe_media(source: str) -> tuple:
+    """
+    Probe the container duration and first video stream's format in one
+    ffprobe run.
+
+    Returns (duration_seconds or None, video_info or None). video_info is
+    ffprobe's own stream dict: pix_fmt, height, color_space, color_transfer,
+    color_primaries — any of which may be missing.
+    """
     try:
         proc = await asyncio.create_subprocess_exec(
             "ffprobe", "-v", "error",
-            "-show_entries", "format=duration",
-            "-of", "default=noprint_wrappers=1:nokey=1",
+            "-print_format", "json",
+            "-select_streams", "v:0",
+            "-show_entries",
+            "format=duration:stream=pix_fmt,height,color_space,color_transfer,color_primaries",
             source,
             stdout=PIPE, stderr=PIPE,
         )
@@ -560,13 +673,19 @@ async def _probe_duration(source: str) -> Optional[float]:
             except ProcessLookupError:
                 pass
             await proc.wait()
-            logger.warning(f"_probe_duration: ffprobe timed out for {source!r}")
-            return None
-        value = float(stdout.decode().strip())
-        return value if value > 0 else None
+            logger.warning(f"_probe_media: ffprobe timed out for {source!r}")
+            return None, None
+        data = json.loads(stdout)
     except Exception as exc:
-        logger.debug(f"_probe_duration: could not determine duration: {exc}")
-        return None
+        logger.warning(f"_probe_media: could not probe media: {exc}")
+        return None, None
+
+    try:
+        duration = float((data.get("format") or {}).get("duration"))
+    except (TypeError, ValueError):
+        duration = 0.0
+    streams = data.get("streams") or []
+    return (duration if duration > 0 else None), (streams[0] if streams else None)
 
 
 # ── Shared per-channel streaming ─────────────────────────────────────────────
@@ -592,6 +711,38 @@ _IDLE = object()
 _hubs: dict = {}
 
 
+class _ContinuityFixer:
+    """
+    Renumbers MPEG-TS continuity counters across a channel's segments.
+
+    Every segment is its own ffmpeg process, so each one's per-PID 4-bit
+    packet counters restart at 0. To a client that looks like lost packets at
+    every entry boundary ("Packet corrupt"). Rewriting them to carry on from
+    the previous segment makes the output one continuous stream.
+    """
+
+    def __init__(self):
+        self._last: dict = {}   # PID -> last counter value sent
+
+    def fix(self, chunk: bytes) -> bytes:
+        """Return `chunk` (whole TS packets) with continuous counters."""
+        out = bytearray(chunk)
+        last = self._last
+        for pos in range(0, len(out) - _TS_PACKET + 1, _TS_PACKET):
+            pid = ((out[pos + 1] & 0x1F) << 8) | out[pos + 2]
+            if out[pos] != 0x47 or pid == 0x1FFF:    # not a packet / null packet
+                continue
+            flags = out[pos + 3]
+            counter = last.get(pid)
+            if counter is None:
+                counter = flags & 0x0F
+            elif flags & 0x10:                       # only payload packets count
+                counter = (counter + 1) & 0x0F
+            last[pid] = counter
+            out[pos + 3] = (flags & 0xF0) | counter
+        return bytes(out)
+
+
 class _ChannelGone(Exception):
     """The channel row no longer exists."""
 
@@ -604,6 +755,7 @@ class _TranscodeSettings:
         "bug_image_path", "bug_position", "bug_interval_seconds",
         "bug_duration_seconds", "bug_scale_percent",
         "bug_max_height_percent", "bug_opacity_percent",
+        "normalize_output", "output_fps",
     )
 
     def __init__(self, channel: Channel):
@@ -620,6 +772,8 @@ class _TranscodeSettings:
         self.bug_scale_percent = channel.bug_scale_percent or 12
         self.bug_max_height_percent = channel.bug_max_height_percent or 30
         self.bug_opacity_percent = channel.bug_opacity_percent or 100
+        self.normalize_output = bool(channel.normalize_output)
+        self.output_fps = channel.output_fps or _DEFAULT_OUTPUT_FPS
 
 
 class _Segment:
@@ -639,7 +793,7 @@ class _Segment:
     """
 
     def __init__(self, entry, offset_seconds, settings, channel_id, source,
-                 audio_idx, expected_media, ts_offset):
+                 audio_idx, expected_media, ts_offset, video_info=None):
         self.entry = entry
         self.offset_seconds = offset_seconds
         self.settings = settings
@@ -648,6 +802,7 @@ class _Segment:
         self.audio_idx = audio_idx
         self.expected_media = expected_media   # media seconds this run will produce, or None
         self.ts_offset = ts_offset             # first timestamp of this segment's output
+        self.video_info = video_info           # source video format from _probe_media, or None
         self.queue: asyncio.Queue = asyncio.Queue(maxsize=_SEGMENT_QUEUE_CHUNKS)
         self.proc_started = time.monotonic()
         self.wall_elapsed = 0.0
@@ -712,6 +867,9 @@ class _Segment:
                 bug_scale_percent=s.bug_scale_percent,
                 bug_max_height_percent=s.bug_max_height_percent,
                 bug_opacity_percent=s.bug_opacity_percent,
+                video_info=self.video_info,
+                normalize_output=s.normalize_output,
+                output_fps=s.output_fps,
             )
             logger.debug(
                 f"_Segment: starting ffmpeg for '{self.entry.title}' (id={self.entry.id}), "
@@ -824,6 +982,7 @@ class _ChannelHub:
         self.alive = True
         self.current_title: Optional[str] = None
         self._idle_handle = None
+        self._continuity = _ContinuityFixer()
 
     # ── viewers ──────────────────────────────────────────────────────────────
 
@@ -864,6 +1023,7 @@ class _ChannelHub:
             self.task.cancel()
 
     def _broadcast(self, chunk: bytes) -> None:
+        chunk = self._continuity.fix(chunk)
         for sub in list(self.subscribers):
             try:
                 sub.queue.put_nowait(chunk)
@@ -921,7 +1081,12 @@ class _ChannelHub:
             return entry, offset_seconds, _TranscodeSettings(channel)
 
     async def _prepare(self, entry, offset_seconds):
-        """Resolve the source and probe it. Returns (source, audio_idx, expected_media) or None."""
+        """
+        Resolve the source and probe it.
+
+        Returns (source, audio_idx, expected_media, video_info), or None if
+        the source couldn't be resolved.
+        """
         try:
             source = await _resolve_source(entry, self.channel_id)
         except Exception as exc:
@@ -931,13 +1096,19 @@ class _ChannelHub:
                 exc_info=True,
             )
             return None
-        audio_idx, duration = await asyncio.gather(
-            _detect_preferred_audio_index(source), _probe_duration(source)
+        audio_idx, (duration, video_info) = await asyncio.gather(
+            _detect_preferred_audio_index(source), _probe_media(source)
         )
+        if _has_bad_color_tag(video_info):
+            logger.warning(
+                f"ChannelHub {self.channel_id}: '{entry.title}' has a wrong colour tag "
+                f"(color_space=gbr on {video_info.get('pix_fmt')} video), correcting it "
+                f"for this stream. File: {entry.file_path or entry.media_item_id}"
+            )
         if duration is None and getattr(entry, "duration", None):
             duration = float(entry.duration)
         expected = max(0.0, duration - offset_seconds) if duration else None
-        return source, audio_idx, expected
+        return source, audio_idx, expected, video_info
 
     async def _prepare_next(self, cur: _Segment) -> Optional[_Segment]:
         """
@@ -952,14 +1123,14 @@ class _ChannelHub:
         prepared = await self._prepare(entry, offset_seconds)
         if prepared is None:
             return None
-        source, audio_idx, expected = prepared
+        source, audio_idx, expected, video_info = prepared
 
         wait = (cur.remaining() or 0.0) - _PREROLL_SECONDS
         if wait > 0:
             await asyncio.sleep(wait)
         return _Segment(
             entry, offset_seconds, settings, self.channel_id, source, audio_idx,
-            expected, ts_offset=cur.end_offset(),
+            expected, ts_offset=cur.end_offset(), video_info=video_info,
         )
 
     # ── the pipeline ─────────────────────────────────────────────────────────
@@ -996,9 +1167,9 @@ class _ChannelHub:
                         previous_entry = entry      # skip an entry we can't open
                         await asyncio.sleep(2)
                         continue
-                    source, audio_idx, expected = prepared
+                    source, audio_idx, expected, video_info = prepared
                     cur = _Segment(entry, offset_seconds, settings, self.channel_id,
-                                   source, audio_idx, expected, ts_offset)
+                                   source, audio_idx, expected, ts_offset, video_info)
 
                 self.current_title = cur.entry.title
                 logger.info(

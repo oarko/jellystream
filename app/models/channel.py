@@ -56,6 +56,15 @@ class Channel(Base):
     # for vaapi when a machine has more than one GPU. Blank = auto-detect.
     hwaccel_device = Column(String(255), nullable=True)
 
+    # When true, every entry is converted to one fixed output format (16:9
+    # canvas of transcode_max_height, constant output_fps, 8-bit bt709, 48 kHz
+    # stereo) so clients never see the stream change format between entries.
+    normalize_output = Column(Boolean, nullable=False, default=False)
+
+    # Constant frame rate used when normalize_output is on.
+    # One of: "24000/1001", "25", "30000/1001", "60000/1001".
+    output_fps = Column(String(20), nullable=False, default="24000/1001")
+
     # ── On-screen graphic ("bug") ───────────────────────────────────────────────
     # Absolute path to the uploaded image (under LOGOS_PATH), or NULL if none
     # has been uploaded. The bug never appears unless BOTH this is set AND

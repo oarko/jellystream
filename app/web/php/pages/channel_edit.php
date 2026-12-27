@@ -292,6 +292,14 @@ $public_url_is_local = in_array(
         $tc_preset     = $channel['transcode_preset'] ?? 'veryfast';
         $tc_hwaccel    = $channel['hwaccel'] ?? 'none';
         $tc_hw_device  = $channel['hwaccel_device'] ?? '';
+        $tc_normalize  = !empty($channel['normalize_output']);
+        $tc_fps        = $channel['output_fps'] ?? '24000/1001';
+        $fps_options   = [
+            '24000/1001' => '23.976 fps (most movies and TV)',
+            '25'         => '25 fps (PAL)',
+            '30000/1001' => '29.97 fps (NTSC)',
+            '60000/1001' => '59.94 fps (smoothest for mixed content, most CPU)',
+        ];
         $height_options = [
             0    => 'No limit — pass through source resolution',
             2160 => '2160p (4K)',
@@ -310,7 +318,33 @@ $public_url_is_local = in_array(
                 </option>
                 <?php endforeach; ?>
             </select>
-            <div class="hint">Sources taller than this are scaled down; shorter sources are left alone.</div>
+            <div class="hint">Sources taller than this are scaled down; shorter sources are left alone (unless Fixed Output Format is on).</div>
+        </div>
+        <div class="form-group">
+            <div class="toggle-row">
+                <label class="switch">
+                    <input type="checkbox" id="ch-tc-normalize" onchange="onNormalizeChange()" <?php echo $tc_normalize ? 'checked' : ''; ?>>
+                    <span class="slider"></span>
+                </label>
+                <label for="ch-tc-normalize">Fixed Output Format</label>
+            </div>
+            <div class="hint">
+                Turn this on if playback stops when one show ends and the next begins.
+                Everything is converted to one 16:9 picture size (the Max Resolution above,
+                or 1080p if there is no limit), adding black bars where needed, so the
+                stream never changes format between shows. Uses more CPU for small sources.
+                HDR movies may look washed out.
+            </div>
+        </div>
+        <div class="form-group" id="ch-tc-fps-group" <?php echo $tc_normalize ? '' : 'hidden'; ?>>
+            <label>Output Frame Rate</label>
+            <select id="ch-tc-fps">
+                <?php foreach ($fps_options as $val => $label): ?>
+                <option value="<?php echo htmlspecialchars($val); ?>" <?php echo ((string)$tc_fps === (string)$val) ? 'selected' : ''; ?>>
+                    <?php echo htmlspecialchars($label); ?>
+                </option>
+                <?php endforeach; ?>
+            </select>
         </div>
         <div class="form-group">
             <label>Encode Preset</label>
@@ -660,6 +694,10 @@ function onTypeChange() {
 }
 
 // ── Transcode settings ──────────────────────────────────────────────────────────
+function onNormalizeChange() {
+    document.getElementById('ch-tc-fps-group').hidden = !document.getElementById('ch-tc-normalize').checked;
+}
+
 function onHwaccelChange() {
     const hwaccel = document.getElementById('ch-tc-hwaccel').value;
     document.getElementById('ch-tc-device-group').hidden = (hwaccel === 'none');
@@ -1088,6 +1126,8 @@ async function saveChannel() {
         genre_filters:        getGenreFilters(),
         collection_sources:   colSrcs,
         transcode_max_height: parseInt(document.getElementById('ch-tc-max-height').value, 10),
+        normalize_output:     document.getElementById('ch-tc-normalize').checked,
+        output_fps:           document.getElementById('ch-tc-fps').value,
         transcode_preset:     document.getElementById('ch-tc-preset').value,
         hwaccel:              document.getElementById('ch-tc-hwaccel').value,
         hwaccel_device:       document.getElementById('ch-tc-hw-device').value.trim() || null,

@@ -336,3 +336,11 @@ async def test_channel_stops_when_nothing_plays(monkeypatch):
     monkeypatch.setattr(hub, "_prepare", prepare)
     await asyncio.wait_for(hub._produce(), timeout=10)
     assert played == [1, 2, 3, 4, 5]
+
+
+def test_channel_graphic_is_not_reloaded_for_every_frame(tmp_path):
+    image = tmp_path / "bug.png"
+    image.write_bytes(b"x")
+    cmd = _build_ffmpeg_cmd("a.mkv", 0, bug_image_path=str(image))
+    at = cmd.index(str(image))
+    assert cmd[at - 5:at] == ["-framerate", "1", "-loop", "1", "-i"]

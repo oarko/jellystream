@@ -10,7 +10,7 @@ import os
 import re
 from datetime import datetime, timedelta, timezone
 from typing import Optional
-from fastapi import APIRouter, Depends, HTTPException, Response
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import FileResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
@@ -455,8 +455,9 @@ async def stream_channel(
 
 
 # ─── /api/livetv/hls/{version}/{name} ────────────────────────────────────────
-# HLS with captions that can be turned on and off, for versions whose captions
-# setting is "hls". version is "{channel_id}" or "{channel_id}-{sub_id}".
+# The stream as HLS, with captions that can be turned on and off if the captions
+# setting is "hls". It works with any setting, as media servers remember this
+# address for a while. version is "{channel_id}" or "{channel_id}-{sub_id}".
 
 _NO_CACHE = {"Cache-Control": "no-cache"}
 
@@ -474,8 +475,6 @@ async def _hls_session(channel_id: int, sub_id: Optional[int], db: AsyncSession)
     await _check_sub(channel_id, sub_id, db)
     sub = await db.get(SubChannel, sub_id) if sub_id is not None else None
     s = _TranscodeSettings(channel, sub, sub.last_limit_kbps if sub else None)
-    if s.captions != "hls":
-        raise HTTPException(status_code=404, detail="Closed captions aren't set to HLS here")
     key = (channel_id, sub_id)
     session = hls.get_session(key)
     if session is None:
@@ -495,7 +494,7 @@ async def hls_head(version: str, name: str, db: AsyncSession = Depends(get_db)):
 
 
 @router.get("/hls/{version}/{name}")
-async def hls_file(version: str, name: str, db: AsyncSession = Depends(get_db)):
+async def hls_file(version: str, name: str, request: Request, db: AsyncSession = Depends(get_db)):
     """Playlists, video pieces and WebVTT captions. Players start at master.m3u8."""
     from app.services import hls
 
@@ -507,7 +506,10 @@ async def hls_file(version: str, name: str, db: AsyncSession = Depends(get_db)):
     if name in ("master.m3u8", "video.m3u8", "captions.m3u8"):
         session, s = await _hls_session(channel_id, sub_id, db)
         if name == "master.m3u8":
-            text = hls.master_playlist(s, session.language)
+            # Full addresses: for external players Jellyfin passes this text on from
+            # its own address, where short ones would lead nowhere.
+            base = (settings.JELLYSTREAM_PUBLIC_URL or str(request.base_url)).rstrip("/")
+            text = hls.master_playlist(s, session.language, f"{base}/api/livetv/hls/{version}/")
         else:
             # Don't hold a database connection while waiting for the stream.
             await db.close()

@@ -1066,7 +1066,7 @@ function onHwaccelChange() {
 function captionsHint(mode) {
     return {
         burned: 'Viewers can\'t turn these off. To offer both, burn them in on a sub-channel only.',
-        hls: 'Lists the channel with an HLS address (.m3u8). Players that can\'t show WebVTT captions, such as Jellyfin\'s own, play it without them. Subtitles stored as images (Blu-ray, DVD) aren\'t included, and playback runs a few seconds later.',
+        hls: 'Lists the channel with an HLS address (.m3u8), so refresh the guide in Jellyfin after switching to or from this. Players that can\'t show WebVTT captions, such as Jellyfin\'s own, play it without them. Subtitles stored as images (Blu-ray, DVD) aren\'t included, and playback runs a few seconds later.',
     }[mode] || '';
 }
 

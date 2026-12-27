@@ -781,8 +781,8 @@ channel itself is chosen.
 
 - **GET** `/api/livetv/hls/{channel_id}/master.m3u8` or `/api/livetv/hls/{channel_id}-{sub_channel_id}/master.m3u8`
 
-For players that support WebVTT in HLS, such as VLC. Only for channels and sub-channels with `captions`
-set to `"hls"`, otherwise `404`. It carries the same encode as the MPEG-TS stream, which stays available
+For players that support WebVTT in HLS, such as VLC. Captions are included when the channel's or
+sub-channel's `captions` is `"hls"`; with other settings it's the same stream without a caption track. It carries the same encode as the MPEG-TS stream, which stays available
 without captions. HLS runs a few seconds behind it. The stream stops about 45 seconds after the last request.
 
 ### Stream (HEAD probe)

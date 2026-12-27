@@ -671,7 +671,9 @@ def _build_ffmpeg_cmd(
         # the same frame so the overlay filter always has one to composite,
         # for as long as the main video runs. No -ss/-re — it isn't a seekable
         # timeline, just a single looping source frame.
-        cmd += ["-loop", "1", "-i", bug_image_path]
+        # Once a second is enough: every repeat is decoded and resized again,
+        # which for a large image takes more CPU than the video.
+        cmd += ["-framerate", "1", "-loop", "1", "-i", bug_image_path]
 
     # ── Video filter. pre_parts brings frames into system memory if a GPU
     # decoded them and converts them to the channel's format, then the bug image (if active) is

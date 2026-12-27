@@ -137,17 +137,20 @@ def _vtt_time(seconds: float) -> str:
     return f"{ms // 3600000:02}:{ms // 60000 % 60:02}:{ms // 1000 % 60:02}.{ms % 1000:03}"
 
 
-def master_playlist(settings, language: str) -> str:
+def master_playlist(settings, language: str, folder: str) -> str:
     """The address players open: the video, and its captions as a choice."""
     width, height = settings.output_size()
     name = LANGUAGE_NAMES.get(language, language or "Captions")
     code = f',LANGUAGE="{language}"' if language else ""
+    media, group = [], ""
+    if settings.captions == "hls":
+        media = [f'#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="cc",NAME="{name}"{code},DEFAULT=YES,AUTOSELECT=YES,'
+                 f'FORCED=NO,URI="{folder}captions.m3u8"']
+        group = ',SUBTITLES="cc"'
     return "\n".join([
-        "#EXTM3U", "#EXT-X-VERSION:3",
-        f'#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="cc",NAME="{name}"{code},DEFAULT=YES,AUTOSELECT=YES,FORCED=NO,'
-        f'URI="captions.m3u8"',
-        f'#EXT-X-STREAM-INF:BANDWIDTH={settings.total_bitrate() * 1000},RESOLUTION={width}x{height},SUBTITLES="cc"',
-        "video.m3u8", "",
+        "#EXTM3U", "#EXT-X-VERSION:3", *media,
+        f"#EXT-X-STREAM-INF:BANDWIDTH={settings.total_bitrate() * 1000},RESOLUTION={width}x{height}{group}",
+        f"{folder}video.m3u8", "",
     ])
 
 

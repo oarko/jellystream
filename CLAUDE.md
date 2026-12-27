@@ -929,6 +929,8 @@ on elements it may have already destroyed).
   `_ChannelHub.clocks` says which program time a timestamp is. Caption times *are* the video's timestamps, as
   ffmpeg-based players ignore `X-TIMESTAMP-MAP`. Each caption is listed only in the piece it starts in, or VLC shows it twice.
   VLC misses captions for the first seconds after tuning in, also with HLS made by ffmpeg
+- The master playlist needs full addresses: for external players Jellyfin passes its text on from its own address. The HLS
+  address works with every `captions` setting, as media servers remember it
 - Jellyfin's own player can't show HLS captions (tested by the project owner, December 2026): use burned in for it
 - `_probe_media()` uses the length of the video and audio: a file with subtitles that run on is "longer", which left a hole
   in the timestamps at the end of the entry

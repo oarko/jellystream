@@ -309,11 +309,13 @@ async def test_hls_captions_match_the_video(api, db, video, monkeypatch):
     assert "/api/livetv/stream/1\n" in m3u and sub["version"]["hls_path"] in m3u
     base = f"/api/livetv/hls/1-{sub['id']}/"
     assert (await api.head(base + "master.m3u8")).status_code == 200 and not hls._sessions
-    assert (await api.get("/api/livetv/hls/1/master.m3u8")).status_code == 404     # main channel: captions off
     assert (await api.get(base + "v1.ts")).status_code == 404
     try:
         master = (await api.get(base + "master.m3u8")).text
         assert 'NAME="English",LANGUAGE="en"' in master and "RESOLUTION=640x360" in master
+        # Jellyfin passes this on from its own address, so it needs full ones.
+        links = re.findall(r'URI="([^"]+)"|^(http.+)$', master, re.M)
+        assert len(links) == 2 and all((a or b).startswith("http") and base in (a or b) for a, b in links)
         async with asyncio.timeout(20):
             while True:
                 listed = (await api.get(base + "captions.m3u8")).text
@@ -339,6 +341,21 @@ async def test_hls_captions_match_the_video(api, db, video, monkeypatch):
         await stream_proxy.shutdown_streams()
     await asyncio.sleep(0.1)
     assert not hls._sessions
+
+
+@pytest.mark.parametrize("mode", ["off", "burned"])
+@pytest.mark.asyncio
+async def test_hls_address_outlives_the_setting(api, monkeypatch, mode):
+    """Media servers remember it, so changing the setting must not break the channel."""
+    class Session:
+        language = "en"
+
+    async def open_hub(*a): return None, "", ""
+    monkeypatch.setattr(stream_proxy, "open_hub", open_hub)
+    monkeypatch.setattr(hls, "start_session", lambda *a: Session())
+    await api.put("/api/channels/1", json={"captions": mode})
+    got = await api.get("/api/livetv/hls/1/master.m3u8")
+    assert got.status_code == 200 and "video.m3u8" in got.text and "SUBTITLES" not in got.text
 
 
 @pytest.mark.asyncio

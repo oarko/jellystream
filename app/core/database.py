@@ -98,6 +98,10 @@ async def init_db():
         "ALTER TABLE channels ADD COLUMN keep_parts_together BOOLEAN DEFAULT 1",
         "ALTER TABLE channels ADD COLUMN episode_order VARCHAR(20) DEFAULT 'shuffle'",
         "ALTER TABLE schedule_entries ADD COLUMN series_key VARCHAR(255)",
+        "ALTER TABLE channels ADD COLUMN captions VARCHAR(10) DEFAULT 'off'",
+        "ALTER TABLE channels ADD COLUMN caption_language VARCHAR(10)",
+        "ALTER TABLE sub_channels ADD COLUMN captions VARCHAR(10)",
+        "ALTER TABLE sub_channels ADD COLUMN caption_language VARCHAR(10)",
     ]
     for stmt in _migrations:
         try:

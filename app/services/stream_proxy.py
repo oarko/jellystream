@@ -13,8 +13,9 @@ import json
 import os
 import time
 from asyncio.subprocess import PIPE
+from collections import deque
 from datetime import datetime, timezone
-from typing import Optional
+from typing import NamedTuple, Optional
 
 from fastapi import HTTPException
 from fastapi.responses import StreamingResponse
@@ -28,8 +29,10 @@ from app.integrations.jellyfin import JellyfinClient
 from app.models.channel import Channel
 from app.models.schedule_entry import ScheduleEntry
 from app.models.sub_channel import SubChannel
+from app.services import captions as captions_service
 from app.services.bitrate import height_for, split_bitrate, total_bitrate, under_limit
 from app.services.remote_limit import get_remote_limits
+from app.services.ts_segments import TsReader, first_keyframe
 
 logger = get_logger(__name__)
 
@@ -236,6 +239,45 @@ def _output_filters(
         f"setparams=range=tv:colorspace={color[0]}"
         f":color_primaries={color[1]}:color_trc={color[2]}",
     ]
+
+
+def _filter_path(path: str) -> str:
+    """Quote a file name for use as an option inside a filter graph (two levels)."""
+    for special in ("\\", "'", ":"):
+        path = path.replace(special, "\\" + special)
+    for special in ("\\", "'", "[", "]", ",", ";"):
+        path = path.replace(special, "\\" + special)
+    return path
+
+
+def _caption_filters(captions: captions_service.Captions, offset_seconds: int, hdr_output: bool) -> list:
+    """Draw a text subtitle file onto finished frames, so black bars are used too."""
+    draw = f"subtitles=filename={_filter_path(captions.file)}"
+    if hdr_output:
+        # Plain white would be shown at the display's peak brightness: this is
+        # SDR white (203 nits), like _pq_from_sdr() gives.
+        draw += ":force_style=PrimaryColour=&H00949494"
+    # The picture's clock starts at 0 wherever playback starts; the file's doesn't.
+    shift = offset_seconds - captions.file_base
+    if not shift:
+        return [draw]
+    return [f"setpts=PTS+{shift}/TB", draw, f"setpts=PTS-{shift}/TB"]
+
+
+def _image_caption_box(subtitle, video_info: Optional[dict], width: int, height: int) -> tuple:
+    """((width, height), x, y) at which a subtitle's canvas matches the picture under it."""
+    info = video_info or {}
+    shape = (subtitle.width or info.get("width") or 16) / (subtitle.height or info.get("height") or 9)
+    if subtitle.codec == "dvd_subtitle":
+        # DVD pixels aren't square: its canvas covers the video, whatever shape that is.
+        try:
+            across, down = (int(v) for v in info["sample_aspect_ratio"].split(":"))
+            shape = info["width"] / info["height"] * (across / down if across and down else 1)
+        except (KeyError, ValueError, ZeroDivisionError):
+            shape = 4 / 3 if not info.get("width") else info["width"] / info["height"]
+    w = min(width, round(height * shape / 2) * 2)
+    h = min(height, round(width / shape / 2) * 2)
+    return (w, h), (width - w) // 2, (height - h) // 2
 
 
 def _pq_from_sdr() -> str:
@@ -465,6 +507,7 @@ def _build_ffmpeg_cmd(
     hdr_output: bool = False,
     output_aspect: str = "16:9",
     max_bitrate: Optional[int] = None,
+    captions: Optional[captions_service.Captions] = None,
 ) -> list:
     """
     Build the ffmpeg command for one schedule entry.
@@ -541,6 +584,8 @@ def _build_ffmpeg_cmd(
     output_aspect: shape of the output picture, one of _OUTPUT_ASPECTS.
     max_bitrate: upper limit in kbit/s for the whole stream, audio and
         packaging included. None = the usual one for the output size.
+    captions: subtitles to draw into the picture (and play_seconds, which
+        limits how much of the entry this command plays).
     """
     # When any -map is present ffmpeg disables automatic stream selection, so
     # we must map both video and audio explicitly.  If ffprobe identified a
@@ -611,6 +656,10 @@ def _build_ffmpeg_cmd(
     if decode_hwaccel != "none":
         cmd += [*decode_args(decode_hwaccel, decode_device),
                 "-hwaccel_output_format", {"nvdec": "cuda"}.get(decode_hwaccel, decode_hwaccel)]
+    burn_image = captions.subtitle if captions and captions.draws and not captions.file else None
+    if burn_image and burn_image.width and burn_image.height:
+        # Otherwise ffmpeg assumes the video's size, which is wrong for cropped movies.
+        cmd += ["-canvas_size", f"{burn_image.width}x{burn_image.height}"]
     cmd += ["-i", source]
 
     bug_active = bool(bug_image_path and os.path.isfile(bug_image_path))
@@ -640,15 +689,35 @@ def _build_ffmpeg_cmd(
         video_info, max_height, output_fps, hdr_output, gpu_convert, output_aspect
     )
     pre_parts = list(sw_filters)
+    if captions and captions.file:
+        pre_parts += _caption_filters(captions, offset_seconds, hdr_output)
     if decode_hwaccel != "none":
         pre_parts = _download_filters(decode_hwaccel, video_info, max_height, output_aspect) + pre_parts
     post_parts = [] if hwaccel == "none" else [hw_format, *upload]
 
-    if not bug_active:
+    fc_parts = []
+    base_pad = "[0:v]"
+    overlay_format = ":format=yuv420p10" if hdr_output else ""   # default is 8-bit
+    if bug_active or burn_image:
+        fc_parts.append(f"[0:v]{','.join(pre_parts)}[base]")
+        base_pad = "[base]"
+    if burn_image:
+        size, x, y = _image_caption_box(burn_image, video_info, *_canvas(max_height, output_aspect))
+        to_pq = f",format=rgba,lutrgb=r={_pq_from_sdr()}:g={_pq_from_sdr()}:b={_pq_from_sdr()}" if hdr_output else ""
+        # ffmpeg repeats the caption for every frame, and converting it each time
+        # takes longer than the encoding: 8 times a second is plenty.
+        fc_parts.append(f"[0:{burn_image.stream_index}]fps=8,scale={size[0]}:{size[1]}{to_pq}[cc]")
+        fc_parts.append(f"[base][cc]overlay={x}:{y}:eof_action=pass{overlay_format}[captioned]")
+        base_pad = "[captioned]"
+
+    if not bug_active and not burn_image:
         vf_parts = pre_parts + post_parts
         if vf_parts:
             cmd += ["-vf", ",".join(vf_parts)]
         cmd += ["-map", "0:v:0", *audio_map]
+    elif not bug_active:
+        fc_parts.append(f"{base_pad}{','.join(post_parts) or 'null'}[vfinal]")
+        cmd += ["-filter_complex", ";".join(fc_parts), "-map", "[vfinal]", *audio_map]
     else:
         scale_pct = max(1, min(100, bug_scale_percent)) / 100.0
         max_h_pct = max(1, min(100, bug_max_height_percent)) / 100.0
@@ -658,11 +727,6 @@ def _build_ffmpeg_cmd(
             enable_clause = f":enable='lt(mod(t\\,{bug_interval_seconds}),{bug_duration_seconds})'"
         position_expr = _BUG_POSITION_EXPR[bug_position]
 
-        base_pad = "[0:v]"
-        fc_parts = []
-        if pre_parts:
-            fc_parts.append(f"[0:v]{','.join(pre_parts)}[base]")
-            base_pad = "[base]"
         # scale2ref: scale input [1:v] (the bug) relative to the reference's
         # ([base_pad]) dimensions — [wm] is the scaled bug, [basev] is the
         # reference passed through unchanged. Confirmed empirically (actual
@@ -694,7 +758,6 @@ def _build_ffmpeg_cmd(
             # than having its alpha overwritten outright.
             fc_parts.append(f"{wm_label}format=rgba,colorchannelmixer=aa={opacity}[wmt]")
             wm_label = "[wmt]"
-        overlay_format = ":format=yuv420p10" if hdr_output else ""   # default is 8-bit
         fc_parts.append(f"[basev]{wm_label}overlay={position_expr}{enable_clause}{overlay_format}[vout]")
         final_label = "[vout]"
         if post_parts:
@@ -754,6 +817,8 @@ def _build_ffmpeg_cmd(
 
     # ── Audio ────────────────────────────────────────────────────────────────
     cmd += ["-c:a", "aac", "-b:a", f"{audio_kbps}k", "-ac", str(channels), "-ar", "48000"]
+    if captions and captions.play_seconds:
+        cmd += ["-t", str(captions.play_seconds)]
     if output_ts_offset > 0:
         cmd += ["-output_ts_offset", f"{output_ts_offset:.3f}"]
     cmd += [
@@ -807,8 +872,9 @@ async def _drain_stderr(process, tail: bytearray, max_tail: int = 4000) -> None:
 
 async def _probe_media(source: str) -> tuple:
     """
-    Probe the container duration and first video stream's format in one
-    ffprobe run.
+    Probe the playing time and first video stream's format in one ffprobe
+    run. The playing time is that of the video and audio: a file as a whole
+    can be longer, when its subtitles run on after the end.
 
     Returns (duration_seconds or None, video_info or None). video_info is
     ffprobe's own stream dict: codec_name, pix_fmt, width, height, color_space, color_transfer,
@@ -818,9 +884,8 @@ async def _probe_media(source: str) -> tuple:
         proc = await asyncio.create_subprocess_exec(
             "ffprobe", "-v", "error",
             "-print_format", "json",
-            "-select_streams", "v:0",
             "-show_entries",
-            "format=duration:stream=codec_name,pix_fmt,width,height,color_space,color_transfer,color_primaries",
+            "format=duration:stream_tags:stream=codec_type,duration,codec_name,pix_fmt,width,height,sample_aspect_ratio,color_space,color_transfer,color_primaries",
             source,
             stdout=PIPE, stderr=PIPE,
         )
@@ -844,7 +909,25 @@ async def _probe_media(source: str) -> tuple:
     except (TypeError, ValueError):
         duration = 0.0
     streams = data.get("streams") or []
-    return (duration if duration > 0 else None), (streams[0] if streams else None)
+    videos = [s for s in streams if s.get("codec_type") == "video"]
+    played = [_track_seconds(s) for s in streams if s.get("codec_type") in ("video", "audio")]
+    if videos and all(played) and max(played) < duration:
+        duration = max(played)
+    return (duration if duration > 0 else None), (videos[0] if videos else None)
+
+
+def _track_seconds(stream: dict) -> float:
+    """Length of one track as ffprobe reports it (Matroska keeps it in a tag), 0 = unknown."""
+    try:
+        return float(stream["duration"])
+    except (KeyError, ValueError):
+        pass
+    tag = next((v for k, v in (stream.get("tags") or {}).items() if k.upper().startswith("DURATION")), "")
+    try:
+        hours, minutes, seconds = tag.split(":")
+        return int(hours) * 3600 + int(minutes) * 60 + float(seconds)
+    except ValueError:
+        return 0.0
 
 
 # ── Shared per-channel streaming ─────────────────────────────────────────────
@@ -923,7 +1006,7 @@ class _TranscodeSettings:
         "bug_duration_seconds", "bug_scale_percent",
         "bug_max_height_percent", "bug_opacity_percent",
         "output_fps", "output_audio", "output_aspect", "hdr_output", "allow_cpu_hdr",
-        "max_bitrate",
+        "max_bitrate", "captions", "caption_language",
     )
 
     def __init__(self, channel: Channel, sub: Optional[SubChannel] = None,
@@ -958,6 +1041,9 @@ class _TranscodeSettings:
             self.hwaccel != "none" or self.allow_cpu_hdr
         )
 
+        self.captions = owner("captions").captions or "off"
+        self.caption_language = captions_service.wanted_language(owner("caption_language").caption_language)
+
         self.max_bitrate = sub.max_bitrate_kbps if sub is not None else None
         if sub is not None and sub.follow_remote_limit and limit_kbps:
             allowed = under_limit(limit_kbps)
@@ -965,14 +1051,30 @@ class _TranscodeSettings:
             video, _ = split_bitrate(self.max_bitrate, _OUTPUT_AUDIO[self.output_audio][1])
             self.max_height = height_for(video, self.output_height(), self.hdr_output)
 
+    def output_size(self) -> tuple:
+        return _canvas(self.max_height, self.output_aspect)
+
     def output_height(self) -> int:
-        return _canvas(self.max_height)[1]
+        return self.output_size()[1]
 
     def total_bitrate(self) -> int:
         """Most the whole stream uses, in kbit/s."""
         usual = total_bitrate(_video_bitrate(self.output_height(), self.hdr_output),
                               _OUTPUT_AUDIO[self.output_audio][1])
         return min(usual, self.max_bitrate or usual)
+
+
+class _Start(NamedTuple):
+    """Queued ahead of a segment's output: what its first picture is."""
+    position: int                       # seconds into the program
+    captions: Optional[captions_service.Captions]
+
+
+class _Clock(NamedTuple):
+    """Ties a timestamp in the stream to a moment in a program."""
+    timestamp: int
+    position: int
+    captions: Optional[captions_service.Captions]
 
 
 class _Segment:
@@ -990,16 +1092,29 @@ class _Segment:
          test compares the two decoders for that reason.
       2. software decode + hardware encode (skipped when hwaccel is "none")
       3. full software — on an HDR channel only if allow_cpu_hdr is set
+    and with captions to burn in, once more without them.
+
+    If captions.play_seconds is set it ends there, and the entry carries on in
+    another segment from continues_at.
     """
 
     def __init__(self, entry, offset_seconds, settings, channel_id, source,
-                 audio_idx, expected_media, ts_offset, video_info=None):
+                 audio_idx, expected_media, ts_offset, video_info=None, captions=None):
         self.entry = entry
         self.offset_seconds = offset_seconds
         self.settings = settings
         self.channel_id = channel_id
         self.source = source
         self.audio_idx = audio_idx
+        self.captions = captions
+        self.continues_at = None
+        if captions and captions.play_seconds:
+            # Not worth another segment for the last few seconds.
+            if expected_media is None or captions.play_seconds < expected_media - 5:
+                self.continues_at = offset_seconds + captions.play_seconds
+                expected_media = captions.play_seconds
+            else:
+                captions.play_seconds = None
         self.expected_media = expected_media   # media seconds this run will produce, or None
         self.ts_offset = ts_offset             # first timestamp of this segment's output
         self.video_info = video_info           # source video format from _probe_media, or None
@@ -1057,8 +1172,13 @@ class _Segment:
             stages = [(hwaccel, "none"), ("none", "none")]
         if s.decode_hwaccel != "none" and (_is_4k(self.video_info) or not s.decode_4k_only):
             stages.insert(0, (hwaccel, s.decode_hwaccel))
+        stages = [(*stage, self.captions) for stage in stages]
+        if self.captions and s.captions == "burned" and self.captions.draws:
+            # A damaged subtitle must not cost viewers the program.
+            without = captions_service.Captions(play_seconds=self.captions.play_seconds)
+            stages.append((hwaccel, "none", without))
 
-        for stage_index, (stage_hwaccel, stage_decode) in enumerate(stages):
+        for stage_index, (stage_hwaccel, stage_decode, stage_captions) in enumerate(stages):
             is_last_stage = stage_index == len(stages) - 1
             cmd = _build_ffmpeg_cmd(
                 self.source, self.offset_seconds, self.audio_idx,
@@ -1082,6 +1202,7 @@ class _Segment:
                 hdr_output=s.hdr_output,
                 output_aspect=s.output_aspect,
                 max_bitrate=s.max_bitrate,
+                captions=stage_captions if s.captions == "burned" else None,
             )
             logger.debug(
                 f"_Segment: starting ffmpeg for '{self.entry.title}' (id={self.entry.id}), "
@@ -1101,6 +1222,7 @@ class _Segment:
             stderr_task = asyncio.create_task(_drain_stderr(process, stderr_tail))
             sent = 0
             buf = bytearray()
+            await self.queue.put(_Start(self.offset_seconds, stage_captions))
             try:
                 while True:
                     data = await process.stdout.read(65536)
@@ -1203,6 +1325,10 @@ class _ChannelHub:
         self.current_title: Optional[str] = None
         self._idle_handle = None
         self._continuity = _ContinuityFixer()
+        self.clocks: deque = deque(maxlen=6)    # the latest _Clocks, for hls.py
+        self._starting: Optional[_Start] = None
+        self._reader = TsReader()
+        self._prefetch: Optional[asyncio.Task] = None
 
     # ── viewers ──────────────────────────────────────────────────────────────
 
@@ -1244,6 +1370,11 @@ class _ChannelHub:
 
     def _broadcast(self, chunk: bytes) -> None:
         chunk = self._continuity.fix(chunk)
+        if self._starting is not None:
+            timestamp = first_keyframe(chunk, self._reader)
+            if timestamp is not None:
+                self.clocks.append(_Clock(timestamp, *self._starting))
+                self._starting = None
         for sub in list(self.subscribers):
             try:
                 sub.queue.put_nowait(chunk)
@@ -1260,7 +1391,7 @@ class _ChannelHub:
 
     # ── schedule lookup ──────────────────────────────────────────────────────
 
-    async def _plan_next(self, previous_entry):
+    async def _plan_next(self, previous_entry, resume_at: Optional[int] = None):
         """
         Pick the next entry to play. Returns (entry, offset_seconds, settings),
         or None if nothing is scheduled. Raises _ChannelGone if the channel
@@ -1272,13 +1403,18 @@ class _ChannelHub:
         runtime, which can differ slightly from the real file, and re-deriving
         position from the clock would skip or repeat content. If nothing is
         scheduled after the previous entry this returns None (a gap).
+
+        resume_at: carry on with previous_entry from there instead, because the
+        segment that played it stopped early (see _Segment.continues_at).
         """
         offset_seconds = 0
         # Short-lived session per lookup: holding one for the life of a
         # stream (hours) leaks pooled connections, and the ORM would keep
         # returning an already-loaded (stale) Channel from its identity map.
         async with AsyncSessionLocal() as session:
-            if previous_entry is None:
+            if resume_at is not None:
+                entry, offset_seconds = previous_entry, resume_at
+            elif previous_entry is None:
                 entry = await get_current_entry(self.channel_id, session)
                 if entry:
                     now = datetime.now(timezone.utc).replace(tzinfo=None)
@@ -1369,13 +1505,39 @@ class _ChannelHub:
         expected = max(0.0, duration - offset_seconds) if duration else None
         return source, audio_idx, expected, video_info
 
+    async def _prepare_captions(self, source, offset_seconds, settings, extra: dict) -> None:
+        """Add the entry's captions, if the channel shows them, to a _Segment's arguments."""
+        if getattr(settings, "captions", "off") == "off":
+            return
+        try:
+            extra["captions"] = await captions_service.prepare(
+                source, offset_seconds, settings.captions, settings.caption_language)
+        except Exception as exc:
+            logger.error(f"ChannelHub {self.label}: captions failed, playing without: {exc}", exc_info=True)
+
+    async def _read_captions_ahead(self, entry) -> None:
+        """Read the captions of the entry after this one, which can take minutes, while there's time."""
+        try:
+            plan = await self._plan_next(entry)
+            if plan and plan[2].captions != "off":
+                source = await _resolve_source(plan[0], self.channel_id)
+                subtitle = await captions_service.find_subtitle(
+                    source, plan[2].caption_language, images=plan[2].captions == "burned")
+                if subtitle and not subtitle.is_image:
+                    captions_service.open_track(source, subtitle, 0, gently=True)
+        except _ChannelGone:
+            pass
+        except Exception as exc:
+            logger.warning(f"ChannelHub {self.label}: could not read captions ahead: {exc!r}")
+
     async def _prepare_next(self, cur: _Segment) -> Optional[_Segment]:
         """
         Look up and probe the entry after `cur`, wait until it's nearly time,
         then launch its ffmpeg so its first output is already buffered when
         `cur` ends. Returns None if there's nothing to pre-start.
         """
-        plan = await self._plan_next(cur.entry)
+        plan = await (self._plan_next(cur.entry) if cur.continues_at is None
+                      else self._plan_next(cur.entry, cur.continues_at))
         if plan is None:
             return None
         entry, offset_seconds, settings = plan
@@ -1383,13 +1545,15 @@ class _ChannelHub:
         if prepared is None:
             return None
         source, audio_idx, expected, video_info = prepared
+        extra: dict = {}
+        await self._prepare_captions(source, offset_seconds, settings, extra)
 
         wait = (cur.remaining() or 0.0) - _PREROLL_SECONDS
         if wait > 0:
             await asyncio.sleep(wait)
         return _Segment(
             entry, offset_seconds, settings, self.channel_id, source, audio_idx,
-            expected, ts_offset=cur.end_offset(), video_info=video_info,
+            expected, ts_offset=cur.end_offset(), video_info=video_info, **extra,
         )
 
     # ── the pipeline ─────────────────────────────────────────────────────────
@@ -1398,6 +1562,7 @@ class _ChannelHub:
         cur: Optional[_Segment] = None
         next_task: Optional[asyncio.Task] = None
         previous_entry = None
+        resume_at = None
         ts_offset = 0.0
         gap_logged = False
         failed_in_a_row = 0
@@ -1406,7 +1571,8 @@ class _ChannelHub:
             while True:
                 if cur is None:
                     try:
-                        plan = await self._plan_next(previous_entry)
+                        plan = await (self._plan_next(previous_entry) if resume_at is None
+                                      else self._plan_next(previous_entry, resume_at))
                     except _ChannelGone:
                         logger.warning(f"ChannelHub {self.label}: channel deleted, stopping")
                         return
@@ -1424,18 +1590,23 @@ class _ChannelHub:
                     entry, offset_seconds, settings = plan
                     prepared = await self._prepare(entry, offset_seconds)
                     if prepared is None:
-                        previous_entry = entry      # skip an entry we can't open
+                        previous_entry, resume_at = entry, None     # skip an entry we can't open
                         await asyncio.sleep(2)
                         continue
                     source, audio_idx, expected, video_info = prepared
+                    extra = {}
+                    await self._prepare_captions(source, offset_seconds, settings, extra)
                     cur = _Segment(entry, offset_seconds, settings, self.channel_id,
-                                   source, audio_idx, expected, ts_offset, video_info)
+                                   source, audio_idx, expected, ts_offset, video_info, **extra)
 
                 self.current_title = cur.entry.title
                 logger.info(
                     f"ChannelHub {self.label}: now playing '{cur.entry.title}' "
                     f"(id={cur.entry.id}, offset={cur.offset_seconds}s)"
                 )
+
+                if getattr(getattr(cur, "settings", None), "captions", "off") != "off":
+                    self._prefetch = asyncio.create_task(self._read_captions_ahead(cur.entry))
 
                 # Forward this segment to every viewer until it ends.
                 while True:
@@ -1445,6 +1616,9 @@ class _ChannelHub:
                         chunk = _IDLE
                     if chunk is None:
                         break
+                    if isinstance(chunk, _Start):
+                        self._starting = chunk
+                        continue
                     if chunk is _IDLE:
                         if cur.task.done() and cur.queue.empty():
                             break
@@ -1460,6 +1634,7 @@ class _ChannelHub:
                 # settling first so its final numbers (clean / elapsed) are set.
                 await asyncio.wait({cur.task}, timeout=5.0)
                 previous_entry = cur.entry
+                resume_at = getattr(cur, "continues_at", None)
                 ts_offset = cur.end_offset()
                 failed_in_a_row = 0 if cur.has_output else failed_in_a_row + 1
                 if failed_in_a_row >= _MAX_FAILED_ENTRIES:
@@ -1492,6 +1667,8 @@ class _ChannelHub:
             logger.error(f"ChannelHub {self.label}: pipeline crashed: {exc}", exc_info=True)
         finally:
             self.alive = False
+            if self._prefetch is not None:
+                self._prefetch.cancel()
             if _hubs.get(self.key) is self:
                 del _hubs[self.key]
             if next_task is not None:
@@ -1541,16 +1718,18 @@ async def shutdown_streams() -> None:
             await t
         except (asyncio.CancelledError, Exception):
             pass
+    await captions_service.shutdown()
 
 
-async def stream_channel(
+async def open_hub(
     channel_id: int, db: AsyncSession, sub_id: Optional[int] = None
-) -> StreamingResponse:
+) -> tuple:
     """
-    Attach the caller to the live stream of a channel (or its sub-channel sub_id), starting the channel's
-    ffmpeg pipeline if nobody is watching it yet. A second (third, ...) viewer
-    joins the existing pipeline at its current position rather than starting
-    another encode.
+    The pipeline of a channel (or its sub-channel sub_id), a new one if nobody
+    is watching it yet. It starts playing when someone subscribes to it.
+
+    Returns (hub, title of what's playing, offset or "live"). Raises 404 if
+    there's nothing to play.
     """
     logger.info(f"stream_channel: channel_id={channel_id}, sub_id={sub_id}")
 
@@ -1580,6 +1759,18 @@ async def stream_channel(
             hub = _ChannelHub(channel_id, sub_id)
             _hubs[key] = hub
 
+    return hub, title, offset_header
+
+
+async def stream_channel(
+    channel_id: int, db: AsyncSession, sub_id: Optional[int] = None
+) -> StreamingResponse:
+    """
+    Attach the caller to the live stream of a channel or sub-channel. A second
+    (third, ...) viewer joins the existing pipeline at its current position
+    rather than starting another encode.
+    """
+    hub, title, offset_header = await open_hub(channel_id, db, sub_id)
     sub = hub.subscribe()
     return StreamingResponse(
         _subscriber_stream(hub, sub),

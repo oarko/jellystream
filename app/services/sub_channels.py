@@ -79,9 +79,14 @@ def version_name(channel: Channel, sub: Optional[SubChannel] = None) -> str:
     return f"{channel.name} ({sub.name})" if sub else channel.name
 
 
+def hls_path(channel: Channel, sub: Optional[SubChannel] = None) -> str:
+    return f"/api/livetv/hls/{channel.id}{f'-{sub.id}' if sub else ''}/master.m3u8"
+
+
 def describe_version(channel: Channel, sub: Optional[SubChannel] = None) -> dict:
     """What a viewer of the channel, or of one of its sub-channels, gets."""
     s = _TranscodeSettings(channel, sub, sub.last_limit_kbps if sub else None)
+    path = f"/api/livetv/stream/{channel.id}" + (f"/{sub.id}" if sub else "")
     return {
         "sub_channel_id": sub.id if sub else None,
         "number": sub_number(channel, sub) if sub else main_number(channel),
@@ -90,7 +95,9 @@ def describe_version(channel: Channel, sub: Optional[SubChannel] = None) -> dict
         "range": "hdr" if s.hdr_output else "sdr",
         "audio": s.output_audio,
         "bitrate_kbps": s.total_bitrate(),
-        "stream_path": f"/api/livetv/stream/{channel.id}" + (f"/{sub.id}" if sub else ""),
+        "captions": s.captions,
+        "stream_path": path,
+        "hls_path": hls_path(channel, sub) if s.captions == "hls" else None,
     }
 
 

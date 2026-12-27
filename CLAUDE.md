@@ -86,6 +86,9 @@ jellystream/
 │   │   ├── bitrate.py             # Splitting a bitrate limit, picture size for a bitrate (no I/O)
 │   │   ├── remote_limit.py        # Media server's bitrate limit for remote viewers
 │   │   ├── sub_channels.py        # Channel numbers, describing and choosing versions
+│   │   ├── captions.py            # Finding and reading subtitles
+│   │   ├── hls.py                 # HLS + WebVTT version of a channel's stream
+│   │   ├── ts_segments.py         # Cutting MPEG-TS at keyframes (no I/O)
 │   │   ├── episode_order.py       # Multi-part / combined-file / in-order rules (no I/O)
 │   │   ├── schedule_generator.py  # Genre-based schedule builder + NFO parsing
 │   │   ├── stream_proxy.py        # ffmpeg stream proxy with offset
@@ -146,6 +149,8 @@ jellystream/
 - normalize_output: Boolean  # unused (the fixed output format is permanent now)
 - output_fps: String(20) default="24000/1001"
 - output_audio: String(20) default="stereo"  # "stereo" | "5.1"
+- captions: String(10) default="off"  # "off" | "burned" | "hls"
+- caption_language: String(10) nullable  # NULL = PREFERRED_AUDIO_LANGUAGE
 - output_range: String(10) default="sdr"  # "sdr" | "hdr" (HDR10 HEVC, needs hwaccel or allow_cpu_hdr)
 - output_aspect: String(10) default="16:9"  # "16:9" | "4:3" (CRT displays)
 - allow_cpu_hdr: Boolean default=False  # HDR conversion/encoding on the CPU
@@ -319,6 +324,7 @@ See [docs/API.md](docs/API.md) for comprehensive documentation.
 - `GET /api/livetv/xmltv/{channel_id}` — XMLTV EPG for one channel
 - `GET /api/livetv/versions/{channel_id}` — A channel's versions, and the one that suits given limits
 - `GET /api/livetv/stream/{channel_id}/{sub_id}` — Stream of a sub-channel
+- `GET /api/livetv/hls/{channel_id}[-{sub_id}]/master.m3u8` — HLS with WebVTT, for `captions="hls"`
 - `GET /api/livetv/thumbnail/{entry_id}` — Serve `.jpg` sidecar for a schedule entry
 - `HEAD /api/livetv/stream/{channel_id}` — Probe endpoint (Jellyfin uses before GET)
 - `GET /api/livetv/stream/{channel_id}` — ffmpeg proxy stream at current offset
@@ -365,6 +371,8 @@ class CreateChannelRequest(BaseModel):
     transcode_max_height: Optional[int] = 1080
     output_fps: str = "24000/1001"      # | "25" | "30000/1001" | "60000/1001"
     output_audio: str = "stereo"        # | "5.1"
+    captions: str = "off"               # | "burned" | "hls"
+    caption_language: Optional[str] = None
     output_range: str = "sdr"           # | "hdr" (400 unless hwaccel or allow_cpu_hdr is set)
     output_aspect: str = "16:9"         # | "4:3"
     allow_cpu_hdr: bool = False
@@ -910,14 +918,23 @@ on elements it may have already destroyed).
 - `choose_version()` (`GET /api/livetv/versions/{id}`) is the one place that decides which version suits a viewer.
   Media server plugins are optional connectors that call it; everything must work without them
 
+### ✅ Phase 3.4 — Closed Captions (complete)
+- `captions.py`: `choose_subtitle()` takes the wanted language or an unlabelled one, never another; skips forced and
+  commentary tracks. Reading an embedded track means reading the whole file (minutes for a large movie), so a
+  `CaptionTrack` is usable while it's being read, and the next entry's is read ahead at 10x speed
+- **Burned in**: text is drawn with `subtitles` after `_output_filters`; its clock is the file's, hence the `setpts` pair. If
+  too little has been read yet, the `_Segment` stops early (`play_seconds`) and the same entry continues in another one
+  (`continues_at`). Image subtitles use `overlay` with `fps=8`: ffmpeg repeats the image for every frame, which halved the speed
+- **HLS**: `HlsSession` is one more viewer of the hub and cuts its MPEG-TS at keyframes, so there's no second encode.
+  `_ChannelHub.clocks` says which program time a timestamp is. Caption times *are* the video's timestamps, as
+  ffmpeg-based players ignore `X-TIMESTAMP-MAP`. Each caption is listed only in the piece it starts in, or VLC shows it twice.
+  VLC misses captions for the first seconds after tuning in, also with HLS made by ffmpeg
+- Jellyfin's own player can't show HLS captions (tested by the project owner, December 2026): use burned in for it
+- `_probe_media()` uses the length of the video and audio: a file with subtitles that run on is "longer", which left a hole
+  in the timestamps at the end of the entry
+- No CEA-608/708 or DVB captions (decided): ffmpeg can't make them from text
+
 ### 🚧 Planned (Phase 3+)
-- Captions. One subtitle lookup feeding several ways to deliver them:
-  - Burned in, as a sub-channel setting (text subtitles first, then image-based ones). For players that can't
-    show HLS captions, which includes Jellyfin's (tested by the project owner, December 2026)
-  - HLS with a selectable WebVTT track, the preferred way where players support it: an extra address per
-    channel that reuses the video already being encoded, so everyone shares one encode
-  - DVB subtitles in MPEG-TS only if needed: ffmpeg can't turn text into them (they are pictures), and text
-    formats end up in MPEG-TS as unlabelled data
 - Optional Jellyfin plugin: reads the app's bitrate limit and capabilities at playback start and plays
   the version chosen by `choose_version()`. Emby could get its own; Plex needs numbered sub-channels
 - Web interface redesign

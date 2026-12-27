@@ -1,5 +1,5 @@
 // The Sub-Channels card in the channel editor. Uses API_BASE, CHANNEL_ID,
-// hardware and esc() from channel_edit.php.
+// hardware, captionsHint() and esc() from channel_edit.php.
 
 const subs = { list: [], main: null, limits: null, editing: null };
 const sub$ = id => document.getElementById('sub-' + id);
@@ -38,6 +38,7 @@ function showSubs() {
             s.enabled && !s.show_in_guide && 'Not listed as its own channel',
             s.follow_remote_limit && (s.last_limit_kbps === null ? "Follows the remote limit, which couldn't be read yet"
                 : s.last_limit_kbps ? `Follows the remote limit of ${mbps(s.last_limit_kbps)}` : 'Follows the remote limit (none is set)'),
+            { burned: 'Captions burned in', hls: 'Selectable captions (HLS)' }[s.version.captions],
             s.number_clash && 'Another channel has the same number',
         ].filter(Boolean), `<button class="btn btn-secondary" type="button" onclick="editSub(${s.id})">Edit</button>
             <button class="btn btn-danger" type="button" onclick="deleteSub(${s.id})">Delete</button>`)).join('')
@@ -68,6 +69,9 @@ async function editSub(id) {
         String(s.transcode_max_height || ''));
     subOptions('range', [same, ['sdr', 'SDR (plays everywhere)'], ['hdr', 'HDR10']], s.output_range || '');
     subOptions('audio', [same, ['stereo', 'Stereo'], ['5.1', '5.1 surround']], s.output_audio || '');
+    subOptions('captions', [same, ['off', 'Off'], ['burned', 'Burned in (part of the picture)'], ['hls', 'Selectable (HLS with WebVTT)']], s.captions || '');
+    subOptions('cc-lang', [same, ...[...document.querySelectorAll('#ch-cc-lang option')].filter(o => o.value).map(o => [o.value, o.text])], s.caption_language || '');
+    showSubCaptions();
     subOptions('preset', [same, ...['ultrafast', 'superfast', 'veryfast', 'faster', 'fast', 'medium'].map(p => [p, p])], s.transcode_preset || '');
     subOptions('encoder', [same, ['none', 'CPU'], ...hardware.encoders.filter(e => e.device).map(e =>
         [value(e.hwaccel, e.device), `${card(e)} — ${e.hwaccel.toUpperCase()}`])], value(s.hwaccel, s.hwaccel_device));
@@ -105,6 +109,12 @@ function showSubNumber() {
         ?? [1, 2, 3, 4, 5, 6, 7, 8, 9].find(p => !used.includes(p));
     sub$('number-auto').textContent = `${whole}.${digits}${position}`;
     sub$('number-hint').hidden = !digits || !position || sub$('number').value.trim() !== '';
+}
+
+function showSubCaptions() {
+    const mode = sub$('captions').value;
+    sub$('captions-hint').textContent = captionsHint(mode);
+    sub$('cc-lang-group').hidden = (mode || subs.main.captions) === 'off';
 }
 
 function subLimit() {
@@ -145,6 +155,7 @@ async function saveSub() {
         enabled: sub$('enabled').checked, show_in_guide: sub$('guide').checked,
         transcode_max_height: parseInt(sub$('height').value, 10) || null,
         output_range: sub$('range').value || null, output_audio: sub$('audio').value || null,
+        captions: sub$('captions').value || null, caption_language: sub$('cc-lang').value || null,
         transcode_preset: sub$('preset').value || null,
         hwaccel, hwaccel_device, decode_hwaccel, decode_device,
         max_bitrate_kbps: Math.round(parseFloat(sub$('bitrate').value) * 1000) || null,

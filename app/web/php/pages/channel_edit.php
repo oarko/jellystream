@@ -377,6 +377,12 @@ $public_url_is_local = in_array(
             576  => '576p (PAL standard definition)',
             480  => '480p (NTSC standard definition)',
         ];
+        $caption_languages = ['ar' => 'Arabic', 'bg' => 'Bulgarian', 'zh' => 'Chinese', 'hr' => 'Croatian', 'cs' => 'Czech', 'da' => 'Danish', 'nl' => 'Dutch', 'en' => 'English', 'et' => 'Estonian', 'fi' => 'Finnish', 'fr' => 'French', 'de' => 'German', 'el' => 'Greek', 'he' => 'Hebrew', 'hi' => 'Hindi', 'hu' => 'Hungarian', 'is' => 'Icelandic', 'id' => 'Indonesian', 'it' => 'Italian', 'ja' => 'Japanese', 'ko' => 'Korean', 'lv' => 'Latvian', 'lt' => 'Lithuanian', 'ms' => 'Malay', 'no' => 'Norwegian', 'fa' => 'Persian', 'pl' => 'Polish', 'pt' => 'Portuguese', 'ro' => 'Romanian', 'ru' => 'Russian', 'sr' => 'Serbian', 'sk' => 'Slovak', 'sl' => 'Slovenian', 'es' => 'Spanish', 'sv' => 'Swedish', 'th' => 'Thai', 'tr' => 'Turkish', 'uk' => 'Ukrainian', 'vi' => 'Vietnamese'];
+        $tc_captions = $channel['captions'] ?? 'off';
+        $tc_cc_lang  = $channel['caption_language'] ?? '';
+        if ($tc_cc_lang !== '' && !isset($caption_languages[$tc_cc_lang])) {
+            $caption_languages[$tc_cc_lang] = $tc_cc_lang;
+        }
         $preset_options = ['ultrafast', 'superfast', 'veryfast', 'faster', 'fast', 'medium'];
         ?>
         <div class="form-group">
@@ -411,6 +417,24 @@ $public_url_is_local = in_array(
                 Stereo mixes surround sound down to two channels. 5.1 plays stereo shows from the
                 front left and right speakers.
             </div>
+        </div>
+        <div class="form-group">
+            <label for="ch-captions">Closed Captions</label>
+            <select id="ch-captions" onchange="onCaptionsChange()">
+                <option value="off"    <?php echo ($tc_captions === 'off')    ? 'selected' : ''; ?>>Off</option>
+                <option value="burned" <?php echo ($tc_captions === 'burned') ? 'selected' : ''; ?>>Burned in (part of the picture, works in every player)</option>
+                <option value="hls"    <?php echo ($tc_captions === 'hls')    ? 'selected' : ''; ?>>Selectable (HLS with WebVTT, for VLC and IPTV players)</option>
+            </select>
+            <div class="hint" id="ch-captions-hint"></div>
+        </div>
+        <div class="form-group" id="ch-cc-lang-group" hidden>
+            <label for="ch-cc-lang">Caption Language</label>
+            <select id="ch-cc-lang">
+                <option value="">Same as the preferred audio language</option>
+                <?php foreach ($caption_languages as $code => $label): ?>
+                <option value="<?php echo htmlspecialchars($code); ?>" <?php echo ($tc_cc_lang === $code) ? 'selected' : ''; ?>><?php echo htmlspecialchars($label); ?></option>
+                <?php endforeach; ?>
+            </select>
         </div>
         <div class="form-group">
             <label>Picture</label>
@@ -756,6 +780,15 @@ $public_url_is_local = in_array(
                 <select id="sub-audio"></select>
             </div>
             <div class="form-group">
+                <label for="sub-captions">Closed Captions</label>
+                <select id="sub-captions" onchange="showSubCaptions()"></select>
+                <div class="hint" id="sub-captions-hint"></div>
+            </div>
+            <div class="form-group" id="sub-cc-lang-group">
+                <label for="sub-cc-lang">Caption Language</label>
+                <select id="sub-cc-lang"></select>
+            </div>
+            <div class="form-group">
                 <label for="sub-range">Picture</label>
                 <select id="sub-range"></select>
                 <div class="hint">SDR is the safest choice for phones and browsers.</div>
@@ -1027,6 +1060,21 @@ function onHwaccelChange() {
         : gpu       ? 'HDR movies are converted to SDR on the GPU.'
         : cpuHdr    ? 'HDR movies are converted to SDR on the CPU.'
         :             'HDR movies are left out of the schedule. To include them, use a GPU or convert them on the CPU.';
+}
+
+// ── Closed captions ─────────────────────────────────────────────────────────────
+function captionsHint(mode) {
+    return {
+        burned: 'Viewers can\'t turn these off. To offer both, burn them in on a sub-channel only.',
+        hls: 'Lists the channel with an HLS address (.m3u8). Players that can\'t show WebVTT captions, such as Jellyfin\'s own, play it without them. Subtitles stored as images (Blu-ray, DVD) aren\'t included, and playback runs a few seconds later.',
+    }[mode] || '';
+}
+
+function onCaptionsChange() {
+    const mode = document.getElementById('ch-captions').value;
+    document.getElementById('ch-cc-lang-group').hidden = mode === 'off';
+    document.getElementById('ch-captions-hint').textContent = captionsHint(mode)
+        + (mode === 'off' ? '' : ' Programs without subtitles in this language play without captions.');
 }
 
 // ── On-screen graphic ("bug") ────────────────────────────────────────────────────
@@ -1458,6 +1506,8 @@ async function saveChannel() {
         collection_sources:   colSrcs,
         transcode_max_height: parseInt(document.getElementById('ch-tc-max-height').value, 10),
         output_audio:         document.getElementById('ch-tc-audio').value,
+        captions:             document.getElementById('ch-captions').value,
+        caption_language:     document.getElementById('ch-cc-lang').value,
         output_range:         document.getElementById('ch-tc-range').value,
         hdr_only:             document.getElementById('ch-tc-hdr-only').checked,
         allow_cpu_hdr:        document.getElementById('ch-tc-cpu-hdr').checked,
@@ -1605,6 +1655,7 @@ filterLibraryPicker();
 
 // Show the picture hint and options matching the saved settings
 onHwaccelChange();
+onCaptionsChange();
 loadHardware();
 
 // Load the show picker if this channel already plays chosen shows in order

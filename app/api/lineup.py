@@ -11,7 +11,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.channels import _validate_transcode_settings
+from app.api.channels import _clean_captions, _validate_transcode_settings
 from app.api.schemas import RenumberRequest, SubChannelConfig
 from app.core.database import get_db
 from app.core.logging_config import get_logger
@@ -154,6 +154,7 @@ async def _apply(channel: Channel, sub: SubChannel, data: SubChannelConfig, db: 
 
     values = {field: getattr(data, field) for field in _FIELDS}
     values["name"] = name
+    values["captions"], values["caption_language"] = _clean_captions(data.captions, data.caption_language)
     values["channel_number"] = (data.channel_number or "").strip() or None
     if not data.hwaccel:
         values["hwaccel"] = values["hwaccel_device"] = None

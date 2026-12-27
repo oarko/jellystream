@@ -107,6 +107,12 @@ class Channel(Base):
     # channel leaves HDR titles out of its schedule and can't be "hdr".
     allow_cpu_hdr = Column(Boolean, nullable=False, default=False)
 
+    # Closed captions: "off" | "burned" (drawn into the picture) | "hls" (sent
+    # next to it as WebVTT, listed with an HLS address instead of MPEG-TS).
+    captions = Column(String(10), nullable=False, default="off")
+    # ISO 639 code, e.g. "en". NULL = the preferred audio language.
+    caption_language = Column(String(10), nullable=True)
+
     # ── On-screen graphic ("bug") ───────────────────────────────────────────────
     # Absolute path to the uploaded image (under LOGOS_PATH), or NULL if none
     # has been uploaded. The bug never appears unless BOTH this is set AND

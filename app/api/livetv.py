@@ -7,6 +7,7 @@ FastAPI does not match "all" as an integer channel_id.
 
 import json
 import os
+import re
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Response
@@ -21,7 +22,7 @@ from app.models.channel import Channel
 from app.models.schedule_entry import ScheduleEntry
 from app.models.sub_channel import SubChannel
 from app.services.sub_channels import (
-    choose_version, describe_version, main_number, number_key, sub_number, version_name,
+    choose_version, describe_version, hls_path, main_number, number_key, sub_number, version_name,
 )
 
 logger = get_logger(__name__)
@@ -87,7 +88,10 @@ def _m3u_line(channel: Channel, sub: Optional[SubChannel] = None) -> str:
     # Quotes would end the attribute, and a line break the entry.
     name = " ".join(version_name(channel, sub).replace('"', "'").split())
     ch_num = sub_number(channel, sub) if sub else main_number(channel)
-    stream_url = f"{_base_url()}/api/livetv/stream/{channel.id}" + (f"/{sub.id}" if sub else "")
+    if ((sub and sub.captions) or channel.captions) == "hls":
+        stream_url = _base_url() + hls_path(channel, sub)
+    else:
+        stream_url = f"{_base_url()}/api/livetv/stream/{channel.id}" + (f"/{sub.id}" if sub else "")
     logo_url = _channel_logo_url(channel)
     logo_attr = f' tvg-logo="{logo_url}"' if logo_url else ""
     lines = (
@@ -448,3 +452,74 @@ async def stream_channel(
     except Exception as e:
         logger.error(f"stream_channel: unexpected error for channel {channel_id}: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=str(e))
+
+
+# ─── /api/livetv/hls/{version}/{name} ────────────────────────────────────────
+# HLS with captions that can be turned on and off, for versions whose captions
+# setting is "hls". version is "{channel_id}" or "{channel_id}-{sub_id}".
+
+_NO_CACHE = {"Cache-Control": "no-cache"}
+
+
+async def _hls_session(channel_id: int, sub_id: Optional[int], db: AsyncSession) -> tuple:
+    """(session, settings), starting the stream if necessary."""
+    from app.services import hls
+    from app.services.stream_proxy import _TranscodeSettings, open_hub
+
+    channel = await db.get(Channel, channel_id)
+    if channel is None:
+        raise HTTPException(status_code=404, detail="Channel not found")
+    if not channel.enabled:
+        raise HTTPException(status_code=403, detail="Channel is disabled")
+    await _check_sub(channel_id, sub_id, db)
+    sub = await db.get(SubChannel, sub_id) if sub_id is not None else None
+    s = _TranscodeSettings(channel, sub, sub.last_limit_kbps if sub else None)
+    if s.captions != "hls":
+        raise HTTPException(status_code=404, detail="Closed captions aren't set to HLS here")
+    key = (channel_id, sub_id)
+    session = hls.get_session(key)
+    if session is None:
+        hub, _, _ = await open_hub(channel_id, db, sub_id)
+        session = hls.start_session(key, hub, s.caption_language)
+    return session, s
+
+
+@router.head("/hls/{version}/{name}")
+async def hls_head(version: str, name: str, db: AsyncSession = Depends(get_db)):
+    """Probe endpoint — doesn't start anything."""
+    match = re.fullmatch(r"(\d+)(?:-(\d+))?", version)
+    if not match or name != "master.m3u8":
+        raise HTTPException(status_code=404, detail="Not found")
+    await _check_sub(int(match[1]), int(match[2]) if match[2] else None, db)
+    return await stream_channel_head(int(match[1]), None, db)
+
+
+@router.get("/hls/{version}/{name}")
+async def hls_file(version: str, name: str, db: AsyncSession = Depends(get_db)):
+    """Playlists, video pieces and WebVTT captions. Players start at master.m3u8."""
+    from app.services import hls
+
+    match = re.fullmatch(r"(\d+)(?:-(\d+))?", version)
+    if not match:
+        raise HTTPException(status_code=404, detail="Not found")
+    channel_id, sub_id = int(match[1]), int(match[2]) if match[2] else None
+
+    if name in ("master.m3u8", "video.m3u8", "captions.m3u8"):
+        session, s = await _hls_session(channel_id, sub_id, db)
+        if name == "master.m3u8":
+            text = hls.master_playlist(s, session.language)
+        else:
+            # Don't hold a database connection while waiting for the stream.
+            await db.close()
+            await session.ready()
+            text = session.playlist(*(("v", "ts") if name == "video.m3u8" else ("c", "vtt")))
+        return Response(text, media_type="application/vnd.apple.mpegurl", headers=_NO_CACHE)
+
+    piece = re.fullmatch(r"(?:v(\d+)\.ts|c(\d+)\.vtt)", name)
+    session = hls.get_session((channel_id, sub_id)) if piece else None
+    if session is None:
+        raise HTTPException(status_code=404, detail="Not found")
+    await db.close()
+    if piece[1]:
+        return Response(session.find(int(piece[1])).data, media_type=_MEDIA_TYPE)
+    return Response(await session.captions(int(piece[2])), media_type="text/vtt", headers=_NO_CACHE)

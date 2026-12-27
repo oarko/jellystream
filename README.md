@@ -20,6 +20,7 @@ A virtual TV channel generator built on top of Jellyfin. JellyStream creates 24/
 - **Collections** — curate named sets of movies/episodes/seasons (including Jellyfin boxset imports) and use them as channel content sources alongside or instead of libraries
 - **Persistent EPG** — schedules stored in SQLite; same time slot = same content regardless of viewer
 - **M3U + XMLTV endpoints** — 3-hour lookback, 7-day forward window for full EPG coverage
+- **Closed captions** per channel or sub-channel — burned into the picture, or selectable (HLS with WebVTT)
 - **Shared ffmpeg stream pipeline with time-offset** — one encode per channel regardless of viewer count; viewers join at the correct position, never restarting from the beginning
 - **Hardware-accelerated transcoding** — optional per-channel VAAPI/QSV/NVENC encode (decode always stays in software) with automatic software fallback
 - **On-screen graphic ("channel bug")** — overlay a logo/watermark image, pick a corner, and schedule how often it flashes on
@@ -36,6 +37,7 @@ A virtual TV channel generator built on top of Jellyfin. JellyStream creates 24/
 - Python 3.11+
 - [Jellyfin](https://jellyfin.org/) server with API key
 - **ffmpeg** and **ffprobe** (required for stream proxy and audio language detection)
+- A **font** for burned-in captions, e.g. `fonts-dejavu-core` (Noto fonts for languages such as Chinese, Japanese or Arabic)
 - PHP 8.x + Lighttpd (for the web interface; included in Docker)
 
 ## Quick Start

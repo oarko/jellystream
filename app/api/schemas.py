@@ -50,6 +50,8 @@ class CreateChannelRequest(BaseModel):
     transcode_max_height: Optional[int] = 1080
     output_fps: str = "24000/1001"      # constant output frame rate
     output_audio: str = "stereo"        # "stereo" | "5.1"
+    captions: str = "off"               # "off" | "burned" | "hls"
+    caption_language: Optional[str] = None  # e.g. "en"; None = the preferred audio language
     output_aspect: str = "16:9"         # "16:9" | "4:3"
     output_range: str = "sdr"           # "sdr" | "hdr" (HDR10; needs hwaccel or allow_cpu_hdr)
     hdr_only: bool = False              # HDR channels: only schedule HDR titles
@@ -97,6 +99,8 @@ class UpdateChannelRequest(BaseModel):
     transcode_max_height: Optional[int] = None
     output_fps: Optional[str] = None
     output_audio: Optional[str] = None
+    captions: Optional[str] = None
+    caption_language: Optional[str] = None  # "" = the preferred audio language
     output_range: Optional[str] = None
     hdr_only: Optional[bool] = None
     allow_cpu_hdr: Optional[bool] = None
@@ -131,6 +135,8 @@ class SubChannelConfig(BaseModel):
     transcode_max_height: Optional[int] = None
     output_range: Optional[str] = None          # "sdr" | "hdr"
     output_audio: Optional[str] = None          # "stereo" | "5.1"
+    captions: Optional[str] = None              # "off" | "burned" | "hls"
+    caption_language: Optional[str] = None
     transcode_preset: Optional[str] = None
     hwaccel: Optional[str] = None
     hwaccel_device: Optional[str] = None

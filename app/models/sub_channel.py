@@ -36,6 +36,9 @@ class SubChannel(Base):
     decode_hwaccel       = Column(String(20), nullable=True)
     decode_device        = Column(String(255), nullable=True)   # belongs to decode_hwaccel
 
+    captions             = Column(String(10), nullable=True)
+    caption_language     = Column(String(10), nullable=True)
+
     # Upper limit for the whole stream (video + audio + overhead). NULL = none.
     max_bitrate_kbps    = Column(Integer, nullable=True)
     # Also stay under the media server's limit for remote viewers.

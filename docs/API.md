@@ -63,6 +63,8 @@ drive automatic schedule generation.
     "transcode_max_height": 1080,
     "output_fps": "24000/1001",
     "output_audio": "stereo",
+    "captions": "off",
+    "caption_language": null,
     "output_range": "sdr",
     "hdr_only": false,
     "allow_cpu_hdr": false,
@@ -173,6 +175,8 @@ their defaults):
   "transcode_max_height": 1080,
   "output_fps": "24000/1001",
   "output_audio": "stereo",
+  "captions": "off",
+  "caption_language": null,
   "output_range": "sdr",
   "hdr_only": false,
   "allow_cpu_hdr": false,
@@ -193,6 +197,12 @@ their defaults):
   "logo_use_bug_image": false
 }
 ```
+
+`captions`: `"off"` | `"burned"` (drawn into the picture, so every player shows them) | `"hls"`
+(WebVTT that viewers can turn on and off; the M3U then lists the [HLS address](#hls-with-captions)).
+`caption_language`: ISO 639 code; `null` (or `""` when updating) = `PREFERRED_AUDIO_LANGUAGE`. Captions come from
+text files next to the video or subtitle tracks inside it, preferring those for the hard of hearing.
+Subtitles stored as images (Blu-ray, DVD) can only be burned in.
 
 Every entry is converted to one fixed format, because clients stop playback when the format
 changes between entries. `transcode_max_height`: the channel's exact output height (`0` or
@@ -287,6 +297,8 @@ and use its logo and on-screen graphic. Each version being watched is a separate
   "show_in_guide": true,
   "transcode_max_height": 720,
   "output_audio": "stereo",
+  "captions": "hls",
+  "caption_language": "en",
   "output_range": "sdr",
   "max_bitrate_kbps": 3000,
   "follow_remote_limit": true,
@@ -296,7 +308,7 @@ and use its logo and on-screen graphic. Each version being watched is a separate
 
 - `channel_number`: `null` follows the channel's number (101 → 101.1, 101.7 → 101.71)
 - `show_in_guide`: `false` leaves it out of the M3U and XMLTV; its stream still works
-- `transcode_max_height`, `output_audio`, `output_range`, `transcode_preset`, `hwaccel` (with
+- `transcode_max_height`, `output_audio`, `captions`, `caption_language`, `output_range`, `transcode_preset`, `hwaccel` (with
   `hwaccel_device`), `decode_hwaccel` (with `decode_device`): `null` = same as the channel
 - `max_bitrate_kbps`: limit for the whole stream, audio and packaging included
 - `follow_remote_limit`: also stay about 10% under the media server's limit for remote viewers, with
@@ -764,6 +776,14 @@ Returns 404 if no thumbnail is available or the file is not on disk.
 Every enabled version of a channel (itself first), and the one that suits a viewer with these limits
 as `chosen`. For media server plugins. Leave out whatever isn't known; with no limits at all the
 channel itself is chosen.
+
+### HLS with Captions
+
+- **GET** `/api/livetv/hls/{channel_id}/master.m3u8` or `/api/livetv/hls/{channel_id}-{sub_channel_id}/master.m3u8`
+
+For players that support WebVTT in HLS, such as VLC. Only for channels and sub-channels with `captions`
+set to `"hls"`, otherwise `404`. It carries the same encode as the MPEG-TS stream, which stays available
+without captions. HLS runs a few seconds behind it. The stream stops about 45 seconds after the last request.
 
 ### Stream (HEAD probe)
 

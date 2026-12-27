@@ -83,6 +83,12 @@ async def daily_schedule_job() -> None:
                     f"{remaining_hours:.1f}h remaining — OK"
                 )
 
+    try:
+        from app.services.captions import clean_cache
+        clean_cache()
+    except Exception as exc:
+        logger.warning(f"daily_schedule_job: could not clean up saved captions: {exc}")
+
     logger.info(
         f"daily_schedule_job: finished — "
         f"{extended} channels extended, {errors} errors"

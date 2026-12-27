@@ -19,6 +19,7 @@ from app.models.genre_filter import GenreFilter
 from app.models.schedule_entry import ScheduleEntry
 from app.models.sub_channel import SubChannel
 from app.api.schemas import CreateChannelRequest, UpdateChannelRequest, RegisterLiveTVRequest
+from app.services.captions import MODES as VALID_CAPTIONS, language_code
 from app.services.sub_channels import describe_version
 
 logger = get_logger(__name__)
@@ -50,6 +51,18 @@ def _validate_episode_order(episode_order: str = None) -> None:
             status_code=400,
             detail=f"Invalid episode_order '{episode_order}'. Must be one of: {sorted(VALID_EPISODE_ORDERS)}",
         )
+
+
+def _clean_captions(mode: str = None, language: str = None) -> tuple:
+    """Checked (captions, caption_language) for storing. The language may be '' for the default."""
+    if mode is not None and mode not in VALID_CAPTIONS:
+        raise HTTPException(
+            status_code=400, detail=f"Invalid captions '{mode}'. Must be one of: {list(VALID_CAPTIONS)}")
+    code = language_code(language)
+    if code and not (code.isalpha() and len(code) <= 3):
+        raise HTTPException(
+            status_code=400, detail=f"'{language}' isn't a language code. Use something like en or eng")
+    return mode, code or None
 
 
 def _validate_transcode_settings(
@@ -145,6 +158,8 @@ def _channel_to_dict(channel: Channel) -> dict:
         "transcode_preset": channel.transcode_preset,
         "output_fps": channel.output_fps,
         "output_audio": channel.output_audio,
+        "captions": channel.captions or "off",
+        "caption_language": channel.caption_language,
         "output_range": channel.output_range,
         "output_aspect": channel.output_aspect,
         "hdr_only": channel.hdr_only,
@@ -282,6 +297,7 @@ async def create_channel(data: CreateChannelRequest, db: AsyncSession = Depends(
         data.decode_hwaccel,
     )
     _validate_episode_order(data.episode_order)
+    captions, caption_language = _clean_captions(data.captions, data.caption_language)
     _validate_bug_settings(
         data.bug_position, data.bug_interval_seconds,
         data.bug_duration_seconds, data.bug_scale_percent,
@@ -300,6 +316,8 @@ async def create_channel(data: CreateChannelRequest, db: AsyncSession = Depends(
         transcode_preset=data.transcode_preset,
         output_fps=data.output_fps,
         output_audio=data.output_audio,
+        captions=captions,
+        caption_language=caption_language,
         output_range=data.output_range,
         hdr_only=data.hdr_only,
         allow_cpu_hdr=data.allow_cpu_hdr,
@@ -416,6 +434,7 @@ async def update_channel(
         data.bug_duration_seconds, data.bug_scale_percent,
         data.bug_max_height_percent, data.bug_opacity_percent,
     )
+    captions, caption_language = _clean_captions(data.captions, data.caption_language)
 
     if data.name is not None:
         channel.name = data.name
@@ -442,6 +461,10 @@ async def update_channel(
         channel.output_fps = data.output_fps
     if data.output_audio is not None:
         channel.output_audio = data.output_audio
+    if captions is not None:
+        channel.captions = captions
+    if data.caption_language is not None:
+        channel.caption_language = caption_language     # "" = back to the default
     if data.output_range is not None:
         channel.output_range = data.output_range
     if data.hdr_only is not None:

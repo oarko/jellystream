@@ -55,6 +55,7 @@ class Settings(BaseSettings):
     # Paths
     COMMERCIALS_PATH: str = "./data/commercials"
     LOGOS_PATH: str = "./data/logos"
+    CAPTIONS_PATH: str = "./data/captions"     # subtitles read from video files, safe to delete
 
     # Scheduler
     SCHEDULER_ENABLED: bool = True

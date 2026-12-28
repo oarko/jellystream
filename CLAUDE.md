@@ -1034,7 +1034,19 @@ defense-in-depth: a bug or unauthorized request to a web-exposed "apply update" 
 couldn't rewrite the app's own source or trigger a restart. `app/api/system.py` therefore only
 reports (local git state, and the latest commit on GitHub via its public REST API — never a
 local `git fetch`, which would need write access to `.git`); `./update.sh` is what actually
-pulls, and it's run by the admin, who owns the tree and already has `sudo` from `setup.sh`.
+pulls, run directly by the admin as themselves (not via `sudo` — see below).
+
+### `update.sh` Must Be Run Without `sudo`
+It escalates internally, via its own `sudo`, only for the one step that needs root (the final
+`systemctl restart`). Running the whole script as `sudo ./update.sh` instead makes every `git`
+command inside it run as root against a checkout root doesn't own — which can make
+`git status --porcelain` misreport the tree as dirty even though a plain `git pull` as the
+owning user succeeds cleanly (observed in production: `sudo ./update.sh` refused with "Local
+changes detected" while `git pull` immediately after, unprivileged, fast-forwarded without any
+complaint). `update.sh` now refuses to run as root at all (checks `id -u`, overridable via
+`JELLYSTREAM_ALLOW_ROOT=1` for anyone with an unusual reason to need it) and — separately — the
+dirty-tree refusal now prints `git status --short` output directly in the error, so it's never
+ambiguous which file triggered it.
 
 ## Development Environment
 

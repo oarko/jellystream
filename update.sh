@@ -11,9 +11,16 @@
 #   ./update.sh nightly      # use nightly for this run and save it to .env
 #   ./update.sh -y           # skip the restart confirmation prompt (auto-restart)
 #
-# Deliberately run by the admin (whoever owns this checkout and has sudo),
-# not by the JellyStream service itself — the service account's code tree
-# is intentionally read-only (see deploy/README.md "Permissions model");
+# Run this AS YOURSELF — do NOT prefix with sudo. It escalates on its own,
+# via its own `sudo`, for the one step that actually needs root (the final
+# `systemctl restart`). Running the whole script under sudo instead makes
+# every git command below run as root against a checkout it doesn't own,
+# which can make `git status` misreport the tree as dirty even when it
+# isn't — this script detects that and refuses rather than guessing.
+#
+# Deliberately run by the admin (whoever owns this checkout), not by the
+# JellyStream service itself — the service account's code tree is
+# intentionally read-only (see deploy/README.md "Permissions model");
 # this script is how updates actually get applied.
 
 set -e
@@ -51,6 +58,21 @@ if [ ! -d .git ]; then
     exit 1
 fi
 
+# This script only needs root for the two systemctl lines near the end, and
+# already escalates those itself via their own `sudo`. Running the WHOLE
+# script with `sudo ./update.sh` instead makes every git command below run
+# as root against a checkout owned by a regular user — git's behavior (and
+# ownership of anything it touches) can then differ from a normal, unprivileged
+# run in ways that are confusing to debug. Run it as the user who owns this
+# checkout instead.
+if [ "$(id -u)" -eq 0 ] && [ -z "${JELLYSTREAM_ALLOW_ROOT:-}" ]; then
+    OWNER="$(stat -c '%U' .git 2>/dev/null || echo unknown)"
+    print_error "Don't run this with sudo — run it as '$OWNER' (the user who owns this checkout):"
+    echo -e "    ${YELLOW}su - $OWNER -c 'cd $(pwd) && ./update.sh $*'${NC}"
+    print_info "The systemctl restart at the end already escalates itself via its own sudo call."
+    exit 1
+fi
+
 if ! git remote get-url origin &>/dev/null; then
     print_error "No 'origin' git remote configured — can't determine where to pull from."
     exit 1
@@ -58,10 +80,15 @@ fi
 
 # Refuse to touch a dirty working tree. Auto-stashing could silently bury
 # someone's in-progress local edits; better to stop and let them decide.
-if [ -n "$(git status --porcelain)" ]; then
+# Files git doesn't track don't count: `git merge` below stops by itself if
+# the update would overwrite one.
+GIT_DIRTY_STATUS="$(git status --porcelain --untracked-files=no)"
+if [ -n "$GIT_DIRTY_STATUS" ]; then
     print_error "Local changes detected in the working tree — refusing to update."
+    print_info "git status --short:"
+    echo "$GIT_DIRTY_STATUS" | sed 's/^/    /'
     print_info "Review with 'git status', then either commit, stash, or discard them first:"
-    echo "    git stash push -u          # set changes aside (restore later with: git stash pop)"
+    echo "    git stash push             # set changes aside (restore later with: git stash pop)"
     echo "    git checkout -- <file>     # discard changes to one file"
     exit 1
 fi
@@ -113,8 +140,9 @@ fi
 
 print_info "Fast-forwarding to origin/${CHANNEL}..."
 if ! git merge --ff-only "origin/${CHANNEL}"; then
-    print_error "Can't fast-forward — local '$CHANNEL' has diverged from origin/${CHANNEL}."
-    print_info "This shouldn't happen on a clean deployment. Resolve manually, e.g.:"
+    print_error "Git couldn't apply the update, and nothing was changed. Its reason is shown above."
+    print_info "If it names files that would be overwritten, move them elsewhere and try again."
+    print_info "Otherwise your local '$CHANNEL' has commits that GitHub doesn't. Compare them with:"
     echo "    git log --oneline HEAD..origin/${CHANNEL}   # what origin has that you don't"
     echo "    git log --oneline origin/${CHANNEL}..HEAD   # what you have that origin doesn't"
     exit 1
@@ -122,17 +150,33 @@ fi
 
 NEW_COMMIT="$(git rev-parse HEAD)"
 
+# True if JellyStream has been running since before the current code arrived,
+# e.g. because it was fetched with `git pull`, which doesn't restart anything.
+_runs_old_code() {
+    local started changed
+    started="$(systemctl show jellystream-api.service -p ActiveEnterTimestamp --value 2>/dev/null)" || return 1
+    [ -n "$started" ] || return 1
+    started="$(date -d "$started" +%s 2>/dev/null)" || return 1
+    changed="$(git log -g -1 --date=unix --format=%gd 2>/dev/null | grep -oE '[0-9]{9,}')" || return 1
+    [ "$started" -lt "$changed" ]
+}
+
+PULLED_EARLIER=0
 if [ "$OLD_COMMIT" = "$NEW_COMMIT" ]; then
     print_success "Already up to date (${NEW_COMMIT:0:7}) on '$CHANNEL'."
-    exit 0
+    if ! _runs_old_code; then
+        exit 0
+    fi
+    PULLED_EARLIER=1
+    print_warning "JellyStream is still running the code from before the last update."
+else
+    print_success "Updated ${OLD_COMMIT:0:7} -> ${NEW_COMMIT:0:7} on '$CHANNEL'."
 fi
-
-print_success "Updated ${OLD_COMMIT:0:7} -> ${NEW_COMMIT:0:7} on '$CHANNEL'."
 
 # ── Reinstall dependencies ───────────────────────────────────────────────
 if [ -d venv ]; then
-    if ! git diff --quiet "$OLD_COMMIT" "$NEW_COMMIT" -- requirements.txt; then
-        print_info "requirements.txt changed — reinstalling dependencies..."
+    if [ "$PULLED_EARLIER" -eq 1 ] || ! git diff --quiet "$OLD_COMMIT" "$NEW_COMMIT" -- requirements.txt; then
+        print_info "Installing dependencies from requirements.txt..."
         venv/bin/pip install -r requirements.txt
         print_success "Dependencies updated."
     else

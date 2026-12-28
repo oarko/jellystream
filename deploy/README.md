@@ -136,16 +136,20 @@ services:
 ./update.sh -y            # skip the "restart now?" prompt
 ```
 
-It's deliberately run by you (the admin who owns this checkout and has
-`sudo`), not by the services themselves — their account can only *read*
-the code tree (see "Permissions model" above), so a web-triggered
-self-update isn't possible under this permission model without weakening
-it. The web UI's **Updates** page (`pages/system.php`) only *checks* GitHub
-for the latest commit on your selected channel (read-only, via GitHub's
-public API — no local git operation) and shows the result; actually
-applying an update is always this script.
+**Run it as yourself — not with `sudo`.** It's deliberately run by the admin who owns this
+checkout, not by the services themselves — their account can only *read* the code tree (see
+"Permissions model" above), so a web-triggered self-update isn't possible under this permission
+model without weakening it. The script already escalates on its own, via its own `sudo`, for
+the one thing that actually needs root (the final `systemctl restart`); running the whole
+script with `sudo ./update.sh` instead makes every `git` command run as root against a checkout
+`root` doesn't own, which can make `git status` misreport the tree as dirty even when it isn't —
+`update.sh` detects this and refuses with a clear message telling you to re-run without sudo.
+The web UI's **Updates** page (`pages/system.php`) only *checks* GitHub for the latest commit on
+your selected channel (read-only, via GitHub's public API — no local git operation) and shows
+the result; actually applying an update is always this script.
 
-`update.sh` refuses to run if the working tree has uncommitted changes, and
+`update.sh` refuses to run if files that belong to JellyStream were changed locally (extra
+files of your own don't matter), and
 only ever fast-forwards (`git merge --ff-only`) — if your local branch has
 diverged from `origin/<channel>` (shouldn't happen on a clean deployment),
 it stops and tells you how to inspect the difference rather than guessing.

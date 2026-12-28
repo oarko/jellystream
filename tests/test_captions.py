@@ -371,18 +371,31 @@ async def test_caption_settings(api):
 
 
 @pytest.mark.asyncio
-async def test_captions_are_listed_ahead_and_until_they_end():
-    """VLC drops captions it only gets as they start."""
+async def test_each_caption_is_listed_once_and_ahead():
+    """VLC drops captions it only gets as they start; mpv stacks repeated ones."""
     class Track:
+        def __init__(self, *cues): self.all = cues
         async def wait(self, *a): pass
-        def cues(self, start, end):
-            return [c for c in [(7.0, 9.5, "Hi"), (30.0, 31.0, "Next program")] if c[0] < end and c[1] > start]
+        def cues(self, start, end): return [c for c in self.all if c[0] < end and c[1] > start]
 
     session = object.__new__(hls.HlsSession)
-    session.pieces = [(n, hls.Piece(n * 2 * CLOCK, 2.0, b"")) for n in range(12)]
-    clock = stream_proxy._Clock(0, 0, Captions(track=Track()))
-    session.hub = type("Hub", (), {"clocks": [clock, stream_proxy._Clock(20 * CLOCK, 0, None)]})()
-    listed = {n: await session.captions(n) for n in range(12)}
-    assert [n for n, text in listed.items() if "Hi" in text] == [1, 2, 3, 4]
-    assert all("00:00:07.000 --> 00:00:09.500" in listed[n] for n in (1, 2, 3, 4))
-    assert not any("Next program" in text for text in listed.values())
+    session.first_number = 0
+    session.pieces = [(n, hls.Piece(n * 2 * CLOCK, 2.0, b"")) for n in range(16)]
+    one = Track((0.5, 1.5, "joined"), (3.0, 9.5, "early"), (9.0, 14.0, "long"), (16.0, 17.0, "later"), (30.0, 31.0, "never"))
+    two = Track((0.2, 1.0, "new"), (3.0, 4.0, "new2"), (5.5, 6.0, "new3"))
+    session.hub = type("Hub", (), {"clocks": [
+        stream_proxy._Clock(0, 0, Captions(track=one)), stream_proxy._Clock(21 * CLOCK, 0, Captions(track=two))]})()
+    listed = [await session.captions(n) for n in range(16)]
+    where = lambda word: [n for n, text in enumerate(listed) if word in text.split("\n")]
+    assert where("joined") == where("early") == [0]
+    assert where("long") == [2] and where("later") == [5] and where("never") == []
+    assert where("new") == where("new2") == [10] and where("new3") == [11]     # 21 s is in piece 10
+    assert "00:00:09.000 --> 00:00:14.000" in listed[2] and "00:00:26.500 --> 00:00:27.000" in listed[11]
+
+
+def test_playlist_says_the_video_has_no_captions_inside():
+    """Android's player offers an empty caption track otherwise."""
+    for captions in ("off", "burned", "hls"):
+        settings = stream_proxy._TranscodeSettings(Channel(name="x", captions=captions))
+        text = hls.master_playlist(settings, "eng", "http://x/")
+        assert text.count("CLOSED-CAPTIONS=NONE") == 1 and ("captions.m3u8" in text) == (captions == "hls")

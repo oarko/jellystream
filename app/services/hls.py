@@ -44,7 +44,7 @@ class HlsSession:
         self._jumps_gone = 0                        # in pieces no longer listed
         # Later sessions always get higher numbers, so a player that was still
         # connected to an earlier one carries on.
-        self._next_number = int(time.time())
+        self._next_number = self.first_number = int(time.time())
         self._changed = asyncio.Event()
         self._sub = hub.subscribe()
         self.task = asyncio.create_task(self._run())
@@ -108,7 +108,12 @@ class HlsSession:
         raise HTTPException(status_code=404, detail="That part of the stream is no longer available")
 
     async def captions(self, number: int) -> str:
-        """The WebVTT file that goes with one piece of video."""
+        """The WebVTT file that goes with one piece of video.
+
+        VLC opens a piece's captions only as it starts playing it, and drops what
+        comes too late, so captions are listed two pieces before they show. Each is
+        listed in one piece only: players based on ffmpeg show repeats stacked.
+        """
         piece = self.find(number)
         # Caption times are the video's own timestamps, so that players that
         # ignore this line (anything using ffmpeg) show them at the right time too.
@@ -118,17 +123,19 @@ class HlsSession:
         clocks = [(ts_difference(c.timestamp, piece.start) / CLOCK, c) for c in self.hub.clocks]
         for i, (begins, clock) in enumerate(clocks):
             ends = clocks[i + 1][0] if i + 1 < len(clocks) else float("inf")
-            # VLC opens a piece's captions only as it starts playing it, and drops
-            # what comes too late. So each caption is also listed in the two pieces
-            # before, and until it ends: some players forget the earlier pieces.
+            # Earlier pieces may have been read before this program was known, so
+            # none of them list its captions: the piece it begins in catches up.
+            first = begins >= 0 or number == self.first_number
             show_from, show_to = max(0.0, begins), min(piece.duration + _CUES_AHEAD, ends)
-            if clock.captions is None or clock.captions.track is None or show_from >= show_to:
+            if (clock.captions is None or clock.captions.track is None
+                    or begins >= piece.duration or show_from >= show_to):
                 continue
             shift = clock.position - begins         # program time at the start of this piece
             track = clock.captions.track
             await track.wait(shift + show_to, _CUE_TIMEOUT)
             for start, end, text in track.cues(shift + show_from, shift + show_to):
-                # Always the same times and text, or players would show it twice.
+                if not first and start - shift < _CUES_AHEAD:
+                    continue                       # listed in an earlier piece
                 start, end = max(start - shift, begins), min(end - shift, ends)
                 at = (piece.start + round(start * CLOCK)) % WRAP / CLOCK
                 out += [f"{_vtt_time(at)} --> {_vtt_time(at + end - start)}", text, ""]
@@ -150,9 +157,10 @@ def master_playlist(settings, language: str, folder: str) -> str:
         media = [f'#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="cc",NAME="{name}"{code},DEFAULT=YES,AUTOSELECT=YES,'
                  f'FORCED=NO,URI="{folder}captions.m3u8"']
         group = ',SUBTITLES="cc"'
+    # Without CLOSED-CAPTIONS=NONE, Android players offer an empty "CC1" track.
     return "\n".join([
         "#EXTM3U", "#EXT-X-VERSION:3", *media,
-        f"#EXT-X-STREAM-INF:BANDWIDTH={settings.total_bitrate() * 1000},RESOLUTION={width}x{height}{group}",
+        f"#EXT-X-STREAM-INF:BANDWIDTH={settings.total_bitrate() * 1000},RESOLUTION={width}x{height}{group},CLOSED-CAPTIONS=NONE",
         f"{folder}video.m3u8", "",
     ])
 

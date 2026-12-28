@@ -927,12 +927,14 @@ on elements it may have already destroyed).
   (`continues_at`). Image subtitles use `overlay` with `fps=8`: ffmpeg repeats the image for every frame, which halved the speed
 - **HLS**: `HlsSession` is one more viewer of the hub and cuts its MPEG-TS at keyframes, so there's no second encode.
   `_ChannelHub.clocks` says which program time a timestamp is. Caption times *are* the video's timestamps, as
-  ffmpeg-based players ignore `X-TIMESTAMP-MAP`. Each caption is listed from two pieces before it shows until it ends, as VLC
-  drops captions that arrive just in time.
+  ffmpeg-based players ignore `X-TIMESTAMP-MAP`. Each caption is listed once, two pieces before it shows: VLC drops
+  captions that arrive just in time, and ffmpeg-based players show repeated ones stacked.
   VLC misses captions for the first seconds after tuning in, also with HLS made by ffmpeg
 - The master playlist needs full addresses: for external players Jellyfin passes its text on from its own address. The HLS
   address works with every `captions` setting, as media servers remember it
-- Jellyfin's own player can't show HLS captions (tested by the project owner, December 2026): use burned in for it
+- Jellyfin's own player can't show HLS captions (tested by the project owner, December 2026): use burned in for it.
+  Jellyfin leaves subtitles out of a live channel's track list, so apps that go by that list (Moonfin 3.2) can't offer them.
+  `CLOSED-CAPTIONS=NONE` keeps Android's Media3 from offering an empty "CC1" track instead
 - `_probe_media()` uses the length of the video and audio: a file with subtitles that run on is "longer", which left a hole
   in the timestamps at the end of the entry
 - No CEA-608/708 or DVB captions (decided): ffmpeg can't make them from text
